@@ -15,6 +15,12 @@ This document tracks implementation decisions from the project brief security mo
 - Tauri CSP is explicitly set (no remote script sources).
 - Command boundary is in Rust; no secrets are exposed to the webview by design.
 - SQLCipher-capable SQLite dependency is included (`rusqlite` with `bundled-sqlcipher`).
+- Vault key hierarchy core is implemented:
+  - Random 32-byte master key.
+  - Passphrase envelope with Argon2id (`m=64MiB, t=3, p=1`).
+  - Separate recovery-key envelope with grouped Base32 display.
+  - HKDF-SHA256 subkey derivation for labeled subkeys.
+- File crypto core is implemented with XChaCha20-Poly1305 stream chunks and encrypted metadata bound to header AAD.
 
 ## Security decisions to enforce in implementation
 
@@ -26,7 +32,6 @@ This document tracks implementation decisions from the project brief security mo
 
 ## Open items
 
-- Implement key hierarchy and envelope format.
-- Add secure wipe/zeroize for key material handling.
+- Expand zeroize coverage across all future long-lived key buffers.
 - Add audit hash-chain verification and tamper tests.
 - Add restore/disaster-recovery validation flow.

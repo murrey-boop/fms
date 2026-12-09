@@ -29,10 +29,17 @@ Rust modules live in `src-tauri/src/`:
 - UI invokes backend commands and receives events.
 - Sync engine is designed to run as a background task in the Rust process.
 
-## Next implementation phase
+## Implemented through Phase 2
 
-Phase 1 focus:
-1. SQLCipher DB bootstrap + migrations.
-2. Windows path sanitization.
-3. Local watcher and hashing pipeline.
-4. Files table shell in the React UI.
+1. Phase 1 local core:
+   - SQLCipher-ready DB bootstrap and schema migrations.
+   - Windows path sanitization.
+   - Local hashing and watcher entrypoint.
+   - Files table shell in the React UI.
+2. Phase 2 crypto/vault core:
+   - Master-key creation and envelope wrapping.
+   - Passphrase envelope (Argon2id -> KEK -> XChaCha20-Poly1305 wrap).
+   - Recovery-key envelope and grouped Base32 recovery key display.
+   - HKDF-SHA256 subkey derivation.
+   - Chunked file encryption/decryption using `aead::stream`.
+   - `create_vault` command writing local `vault.keys.json`.

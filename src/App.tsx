@@ -8,11 +8,19 @@ type SyncStatus = {
   last_sync_at: number | null;
 };
 
+type FileRow = {
+  rel_path: string;
+  state: string;
+  version: number;
+};
+
 function App() {
   const [status, setStatus] = useState<SyncStatus | null>(null);
+  const [files, setFiles] = useState<FileRow[]>([]);
 
   useEffect(() => {
     invoke<SyncStatus>("get_sync_status").then(setStatus);
+    invoke<FileRow[]>("list_files").then(setFiles);
   }, []);
 
   return (
@@ -41,11 +49,21 @@ function App() {
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td colSpan={3} className="placeholder">
-                File index will appear here after Phase 1 backend wiring.
-              </td>
-            </tr>
+            {files.length === 0 ? (
+              <tr>
+                <td colSpan={3} className="placeholder">
+                  No files indexed yet.
+                </td>
+              </tr>
+            ) : (
+              files.map((file) => (
+                <tr key={file.rel_path}>
+                  <td>{file.rel_path}</td>
+                  <td>{file.state}</td>
+                  <td>{file.version}</td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </section>
