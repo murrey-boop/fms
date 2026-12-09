@@ -1,0 +1,1 @@
+//! Optional publish integration module.
