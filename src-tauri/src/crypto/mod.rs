@@ -91,8 +91,8 @@ pub struct VaultCreation {
 }
 
 pub fn create_vault(passphrase: &str) -> Result<VaultCreation, CryptoError> {
-    let mk = random_key();
-    let recovery_key = random_key();
+    let mk = Zeroizing::new(random_key());
+    let recovery_key = Zeroizing::new(random_key());
 
     let passphrase_envelope = wrap_master_with_passphrase(&mk, passphrase)?;
     let recovery_envelope = wrap_master_with_recovery_key(&mk, &recovery_key)?;

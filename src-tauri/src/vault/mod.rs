@@ -1,9 +1,9 @@
 //! Vault layout, manifest, and restore module.
 
 use crate::crypto::VaultKeys;
-use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use tempfile::NamedTempFile;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -24,11 +24,11 @@ pub fn write_vault_keys(path: &Path, keys: &VaultKeys) -> Result<(), VaultError>
     })?;
     std::fs::create_dir_all(parent)?;
 
-    let tmp = path.with_extension("tmp");
-    let mut file = File::create(&tmp)?;
-    file.write_all(&payload)?;
-    file.sync_all()?;
-    std::fs::rename(tmp, path)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(&payload)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)
+        .map_err(|error| VaultError::Io(error.error))?;
     Ok(())
 }
 

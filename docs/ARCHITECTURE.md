@@ -29,7 +29,7 @@ Rust modules live in `src-tauri/src/`:
 - UI invokes backend commands and receives events.
 - Sync engine is designed to run as a background task in the Rust process.
 
-## Implemented through Phase 2
+## Implemented through Phase 3 backend
 
 1. Phase 1 local core:
    - SQLCipher-ready DB bootstrap and schema migrations.
@@ -43,3 +43,12 @@ Rust modules live in `src-tauri/src/`:
    - HKDF-SHA256 subkey derivation.
    - Chunked file encryption/decryption using `aead::stream`.
    - `create_vault` command writing local `vault.keys.json`.
+3. Phase 3 auth and Drive:
+   - OAuth 2.0 authorization-code flow with PKCE S256 and a temporary loopback listener.
+   - Auth state machine (`signed_out`, `authorized`, `refreshing`, `auth_required`).
+   - Access and refresh tokens stored through `keyring` OS credential storage.
+   - Drive v3 API constrained to OAuth scope `drive.file`.
+   - `DriveApi` trait supports mock implementations; API methods cover VaultSync folder discovery/creation, resumable ciphertext upload, download, changes.list, and trash.
+   - Tauri UI can connect an account and create/find the app's VaultSync folder.
+
+The OAuth client ID is supplied by `VAULT_SYNC_GOOGLE_CLIENT_ID`. It is public configuration, not a secret. Live Google-account acceptance testing remains a manual setup step.

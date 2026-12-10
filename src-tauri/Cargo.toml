@@ -38,9 +38,11 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 rand = "0.8"
 base32 = "0.5"
 base64 = "0.22"
-
-[dev-dependencies]
 tempfile = "3"
+async-trait = "0.1"
+keyring = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+url = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
