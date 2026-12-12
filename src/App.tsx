@@ -3,9 +3,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 type SyncStatus = {
-  state: string;
-  pending_changes: number;
+  state: "idle" | "pending" | "unknown";
+  pending_changes: number | null;
   last_sync_at: number | null;
+};
+
+type DbOpenStatus = {
+  state:
+    | "unopened"
+    | "ready"
+    | "fresh"
+    | "key_missing"
+    | "wrong_key"
+    | "not_encrypted"
+    | "corrupt"
+    | "secure_storage_unavailable"
+    | "open_failed";
+  detail: string | null;
 };
 
 type FileRow = {
@@ -91,6 +105,9 @@ function App() {
   const [files, setFiles] = useState<FileRow[]>([]);
   const [deadLetters, setDeadLetters] = useState<DeadLetterRow[]>([]);
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [dbOpenStatus, setDbOpenStatus] = useState<DbOpenStatus | null>(null);
+  const [dbActionBusy, setDbActionBusy] = useState(false);
+  const [confirmDbReset, setConfirmDbReset] = useState(false);
 
   const [vaultExists, setVaultExists] = useState<boolean | null>(null);
   const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(false);
@@ -145,10 +162,16 @@ function App() {
         .catch((error: unknown) => errors.push(`Sync status: ${String(error)}`)),
       invoke<FileRow[]>("list_files")
         .then(setFiles)
-        .catch((error: unknown) => errors.push(`Files: ${String(error)}`)),
+        .catch((error: unknown) => {
+          setFiles([]);
+          errors.push(`Files: ${String(error)}`);
+        }),
       invoke<DeadLetterRow[]>("list_dead_letter_errors")
         .then(setDeadLetters)
-        .catch((error: unknown) => errors.push(`Dead letters: ${String(error)}`)),
+        .catch((error: unknown) => {
+          setDeadLetters([]);
+          errors.push(`Dead letters: ${String(error)}`);
+        }),
       invoke<boolean>("get_vault_status")
         .then(setVaultExists)
         .catch((error: unknown) => errors.push(`Vault status: ${String(error)}`)),
@@ -165,7 +188,28 @@ function App() {
         .then(setAuthState)
         .catch((error: unknown) => setAuthError(String(error))),
     ]);
-    setBackendError(errors.length > 0 ? errors.join(" | ") : null);
+    const openStatus = await invoke<DbOpenStatus>("get_db_open_status").catch(
+      () => null
+    );
+    setDbOpenStatus(openStatus);
+    const dbUnavailable =
+      openStatus !== null &&
+      !["unopened", "ready", "fresh"].includes(openStatus.state);
+    const dbQueryErrors = errors.filter((error) =>
+      /^(Sync status|Files|Dead letters):/.test(error)
+    );
+    const unrelatedErrors = errors.filter(
+      (error) => !/^(Sync status|Files|Dead letters):/.test(error)
+    );
+    if (dbUnavailable && openStatus) {
+      setBackendError(
+        unrelatedErrors.length > 0 ? unrelatedErrors.join(" | ") : null
+      );
+    } else {
+      setBackendError(
+        [...unrelatedErrors, ...new Set(dbQueryErrors)].join(" | ") || null
+      );
+    }
   }, []);
 
   useEffect(() => {
@@ -447,6 +491,36 @@ function App() {
     }
   }
 
+  async function retryDbOpen() {
+    setDbActionBusy(true);
+    setBackendError(null);
+    try {
+      await invoke("retry_db_open");
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setDbActionBusy(false);
+      await loadInitialState();
+    }
+  }
+
+  async function moveDamagedDbAside() {
+    setDbActionBusy(true);
+    setBackendError(null);
+    try {
+      const backupName = await invoke<string>("move_damaged_database_aside");
+      setConfirmDbReset(false);
+      setSyncMessage(
+        `Database moved aside as ${backupName}; a fresh local database was created.`
+      );
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setDbActionBusy(false);
+      await loadInitialState();
+    }
+  }
+
   async function signOut() {
     setAuthBusy(true);
     setAuthError(null);
@@ -496,13 +570,83 @@ function App() {
         </section>
       )}
 
+      {dbOpenStatus &&
+        !["unopened", "ready", "fresh"].includes(dbOpenStatus.state) && (
+          <section
+            aria-live="polite"
+            className="space-y-3 rounded-lg border border-destructive/40 bg-card p-4 text-sm"
+            role="alert"
+          >
+            <p className="font-medium text-destructive">
+              Local database status: {dbOpenStatus.state.replace(/_/g, " ")}.
+            </p>
+            {dbOpenStatus.detail && (
+              <p className="text-foreground">{dbOpenStatus.detail}</p>
+            )}
+            <p className="text-muted-foreground">
+              No database contents were deleted. You can retry, restore from Google Drive, or move this database aside and create a fresh local index.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                className={buttonBase}
+                disabled={dbActionBusy}
+                onClick={() => void retryDbOpen()}
+                type="button"
+              >
+                Retry database open
+              </button>
+              <button
+                className={buttonBase}
+                disabled={dbActionBusy}
+                onClick={() => setRestoreOpen(true)}
+                type="button"
+              >
+                Open Restore from Drive
+              </button>
+              {!confirmDbReset ? (
+                <button
+                  className={buttonBase}
+                  disabled={dbActionBusy || dbOpenStatus.state === "secure_storage_unavailable"}
+                  onClick={() => setConfirmDbReset(true)}
+                  type="button"
+                >
+                  Move damaged database aside and start fresh
+                </button>
+              ) : (
+                <>
+                  <span className="self-center text-destructive">
+                    The old database will be preserved under a timestamped backup name. Continue?
+                  </span>
+                  <button
+                    className={buttonPrimary}
+                    disabled={dbActionBusy}
+                    onClick={() => void moveDamagedDbAside()}
+                    type="button"
+                  >
+                    Confirm and move aside
+                  </button>
+                  <button
+                    className={buttonBase}
+                    disabled={dbActionBusy}
+                    onClick={() => setConfirmDbReset(false)}
+                    type="button"
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
+            </div>
+          </section>
+        )}
+
       <section className="space-y-3 rounded-lg border border-border bg-card p-4">
         <h2 className="text-lg font-medium text-card-foreground">Sync status</h2>
         <p className="text-sm text-foreground">
           State: <strong>{status?.state ?? "unavailable"}</strong>
         </p>
         <p className="text-sm text-muted-foreground">
-          N changes not yet backed up: {status?.pending_changes ?? 0}
+          N changes not yet backed up:{" "}
+          {status?.pending_changes ?? "unknown"}
         </p>
         <div className="flex flex-wrap items-end gap-2">
           <div className="min-w-56 flex-1 space-y-1">

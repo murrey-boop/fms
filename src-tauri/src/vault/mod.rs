@@ -11,6 +11,8 @@ use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
 use thiserror::Error;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use zeroize::Zeroizing;
 
 pub const VAULT_KEYS_FILENAME: &str = "vault.keys.json";
@@ -290,6 +292,17 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
         }
     };
 
+    let db_key = match db_key_store.load_key()? {
+        Some(key) => key,
+        None if db_path.exists() => return Err(db::DbError::KeyMissing.into()),
+        None => {
+            let mut key = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(key.as_mut());
+            db_key_store.store_key(&key)?;
+            key
+        }
+    };
+
     write_atomic_replace(keys_path, &keys_bytes)?;
     let db_snapshot_key = crypto::derive_subkey(&master_key, b"db-snapshot")?;
     let manifest_key = crypto::derive_subkey(&master_key, b"manifest")?;
@@ -317,12 +330,18 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
                         &db_snapshot_key,
                         &EncryptedVaultFile { bytes: enc_bytes },
                     ) {
-                        if sync::hash_bytes(&dec.plaintext) == dec.metadata.plaintext_hash
-                            && write_atomic_replace(db_path, &dec.plaintext).is_ok()
-                        {
-                            let key = db_key_store.load_or_create_key()?;
-                            if let Ok(conn) = db::open_or_create(db_path, &key) {
+                        if sync::hash_bytes(&dec.plaintext) == dec.metadata.plaintext_hash {
+                            let parent = db_path.parent().ok_or(db::DbError::InvalidPath)?;
+                            std::fs::create_dir_all(parent)?;
+                            let mut candidate = NamedTempFile::new_in(parent)?;
+                            candidate.write_all(&dec.plaintext)?;
+                            candidate.as_file().sync_all()?;
+                            if let Ok(conn) = db::open_or_create(candidate.path(), &db_key) {
                                 restored_entries = db::list_tracked_files(&conn)?.len();
+                                drop(conn);
+                                candidate
+                                    .persist(db_path)
+                                    .map_err(|error| VaultError::Io(error.error))?;
                                 strategy = "db_snapshot";
                                 break;
                             }
@@ -347,8 +366,7 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
                             &EncryptedVaultFile { bytes: enc_bytes },
                         ) {
                             if let Ok(segment) = serde_json::from_slice::<ManifestSegment>(&dec.plaintext) {
-                                let key = db_key_store.load_or_create_key()?;
-                                let conn = db::open_or_create(db_path, &key)?;
+                                let conn = db::open_or_create(db_path, &db_key)?;
                                 for entry in &segment.entries {
                                     db::upsert_tracked_file(
                                         &conn,
@@ -385,8 +403,7 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
 
     // 3. Final fallback: scan data/*.vault and VaultSync/*.vault object headers.
     if strategy == "index_rebuild" {
-        let key = db_key_store.load_or_create_key()?;
-        let conn = db::open_or_create(db_path, &key)?;
+        let conn = db::open_or_create(db_path, &db_key)?;
         let mut vault_objects: Vec<DriveObject> = root_children
             .iter()
             .filter(|o| o.name.ends_with(".vault"))
@@ -437,8 +454,7 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
     let mut downloaded_files = 0usize;
     if mode == RestoreMode::DownloadAll {
         std::fs::create_dir_all(local_root)?;
-        let key = db_key_store.load_or_create_key()?;
-        let conn = db::open_or_create(db_path, &key)?;
+        let conn = db::open_or_create(db_path, &db_key)?;
         let tracked = db::list_tracked_files(&conn)?;
         for file in tracked {
             if file.deleted_at.is_some() {
@@ -554,8 +570,20 @@ mod tests {
 
     struct StaticDbKeyStore([u8; 32]);
     impl DbKeyStore for StaticDbKeyStore {
-        fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, db::DbError> {
-            Ok(Zeroizing::new(self.0))
+        fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, db::DbError> {
+            Ok(Some(Zeroizing::new(self.0)))
+        }
+
+        fn store_key(&self, _key: &[u8; 32]) -> Result<(), db::DbError> {
+            Ok(())
+        }
+
+        fn self_test(&self) -> Result<(), db::DbError> {
+            Ok(())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "test"
         }
     }
 

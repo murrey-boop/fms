@@ -40,7 +40,7 @@ base32 = "0.5"
 base64 = "0.22"
 tempfile = "3"
 async-trait = "0.1"
-keyring = "3"
+keyring = { version = "3", features = ["apple-native", "crypto-rust", "sync-secret-service", "windows-native"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 url = "2"
 

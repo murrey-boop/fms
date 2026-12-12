@@ -75,6 +75,9 @@ pub fn run() -> Result<(), tauri::Error> {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_sync_status,
+            commands::get_db_open_status,
+            commands::retry_db_open,
+            commands::move_damaged_database_aside,
             commands::list_files,
             commands::get_vault_status,
             commands::create_vault,

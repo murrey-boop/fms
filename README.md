@@ -41,6 +41,8 @@ VAULT_SYNC_GOOGLE_CLIENT_ID="your-desktop-client-id" npm run tauri dev
 
 The client ID is public application configuration, not a client secret. Tokens and the local SQLCipher database key are stored in the OS credential store and are never returned to the frontend. The app requests only the `drive.file` scope. During OAuth consent-screen testing, Google refresh tokens may expire after seven days.
 
+The database key requires persistent OS credential storage: Linux uses Secret Service (for example GNOME Keyring or KWallet), Windows uses Windows Credential Store, and macOS uses Keychain. On Linux, unlock the desktop keyring before launching the app. If secure storage is unavailable, Vault Sync stops database initialization instead of creating a temporary key. An existing database whose key is missing is preserved and reported as `KeyMissing`; use Restore from Drive or explicitly confirm the move-aside recovery action in the UI.
+
 ### Arch Linux runtime note
 
 If launch fails with:

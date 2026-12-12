@@ -40,9 +40,17 @@ pub struct SyncSummaryEvent {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SyncStatus {
-    pub state: String,
-    pub pending_changes: u64,
+    pub state: SyncState,
+    pub pending_changes: Option<u64>,
     pub last_sync_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    Idle,
+    Pending,
+    Unknown,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,15 +72,74 @@ pub fn get_sync_status(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
 ) -> Result<SyncStatus, String> {
-    ensure_db_open(&app, &db_runtime)?;
+    if ensure_db_open(&app, &db_runtime).is_err() {
+        return Ok(SyncStatus {
+            state: SyncState::Unknown,
+            pending_changes: None,
+            last_sync_at: None,
+        });
+    }
     let status = db_runtime
         .sync_status()
         .map_err(|error| error.to_string())?;
     Ok(SyncStatus {
-        state: status.state,
-        pending_changes: status.pending_changes,
+        state: if status.pending_changes > 0 {
+            SyncState::Pending
+        } else {
+            SyncState::Idle
+        },
+        pending_changes: Some(status.pending_changes),
         last_sync_at: status.last_sync_at,
     })
+}
+
+#[tauri::command]
+pub fn get_db_open_status(db_runtime: State<'_, db::DbRuntime>) -> Result<db::DbOpenStatus, String> {
+    db_runtime.status().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn retry_db_open(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<(), String> {
+    let path = db_path(&app)?;
+    db_runtime
+        .retry_open(&path, &db::CredentialManagerDbKeyStore)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn move_damaged_database_aside(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<String, String> {
+    let path = db_path(&app)?;
+    let moved_to = db_runtime
+        .move_aside_and_start_fresh(&path, &db::CredentialManagerDbKeyStore)
+        .map_err(|error| error.to_string())?;
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+    db_runtime
+        .with_conn(|conn| {
+            audit::append_audit_entry(
+                conn,
+                now,
+                &actor,
+                "database_recreated",
+                None,
+                "ok",
+                Some("Existing local database moved aside after user confirmation."),
+            )
+            .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+    moved_to
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Moved database filename is unavailable.".to_string())
 }
 
 #[tauri::command]
@@ -422,12 +489,13 @@ pub async fn restore_vault(
 
     let access_token = get_drive_access_token(&app, &auth_runtime).await?;
     let drive_client = drive::GoogleDriveClient::new(access_token);
-    let data_dir = app
-        .path()
-        .app_local_data_dir()
+    let db_path = db_path(&app)?;
+    let keys_path = vault_keys_path(&app)?;
+    db::DbKeyStore::self_test(&db::CredentialManagerDbKeyStore)
         .map_err(|error| error.to_string())?;
-    let db_path = data_dir.join(VAULT_DB_FILE);
-    let keys_path = data_dir.join(VAULT_KEYS_FILE);
+    let _previous_db = db_runtime
+        .archive_database_for_restore(&db_path)
+        .map_err(|error| error.to_string())?;
 
     let (report, mk) = vault::restore_vault_from_drive(
         &drive_client,
@@ -442,7 +510,7 @@ pub async fn restore_vault(
     .map_err(|error| error.to_string())?;
 
     db_runtime
-        .open_if_needed(&db_path, &db::CredentialManagerDbKeyStore)
+        .retry_open(&db_path, &db::CredentialManagerDbKeyStore)
         .map_err(|error| error.to_string())?;
     let mut guard = session
         .0
@@ -909,13 +977,16 @@ fn vault_keys_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn ensure_db_open(app: &AppHandle, db_runtime: &db::DbRuntime) -> Result<(), String> {
-    let db_path = app
-        .path()
-        .app_local_data_dir()
-        .map(|path| path.join(VAULT_DB_FILE))
-        .map_err(|error| error.to_string())?;
+    let db_path = db_path(app)?;
     db_runtime
         .open_if_needed(&db_path, &db::CredentialManagerDbKeyStore)
+        .map_err(|error| error.to_string())
+}
+
+fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|path| path.join(VAULT_DB_FILE))
         .map_err(|error| error.to_string())
 }
 

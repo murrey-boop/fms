@@ -4,8 +4,10 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::Connection;
 use rusqlite_migration::{Migrations, M};
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -86,12 +88,16 @@ pub enum DbError {
     Migrate(#[from] rusqlite_migration::Error),
     #[error("database key storage failed: {0}")]
     KeyStorage(String),
+    #[error("database encryption key is missing for an existing database")]
+    KeyMissing,
     #[error("database integrity check failed: {0}")]
     Integrity(String),
     #[error("database state lock is unavailable")]
     LockUnavailable,
     #[error("database path has no parent directory")]
     InvalidPath,
+    #[error("database could not be opened: {0}")]
+    CachedOpenFailure(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -139,8 +145,32 @@ pub struct SyncStatusRecord {
     pub last_sync_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbOpenState {
+    Unopened,
+    Ready,
+    Fresh,
+    KeyMissing,
+    WrongKey,
+    NotEncrypted,
+    Corrupt,
+    SecureStorageUnavailable,
+    OpenFailed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbOpenStatus {
+    pub state: DbOpenState,
+    pub detail: Option<String>,
+}
+
 pub trait DbKeyStore: Send + Sync {
-    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, DbError>;
+    fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, DbError>;
+    fn store_key(&self, key: &[u8; 32]) -> Result<(), DbError>;
+    fn self_test(&self) -> Result<(), DbError>;
+    fn backend_name(&self) -> &'static str;
 }
 
 pub struct CredentialManagerDbKeyStore;
@@ -153,48 +183,221 @@ impl CredentialManagerDbKeyStore {
 }
 
 impl DbKeyStore for CredentialManagerDbKeyStore {
-    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, DbError> {
+    fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, DbError> {
         let entry = Self::entry()?;
         match entry.get_password() {
-            Ok(hex_key) => decode_hex_key(&Zeroizing::new(hex_key)),
-            Err(keyring::Error::NoEntry) => {
-                let mut raw = Zeroizing::new([0u8; 32]);
-                OsRng.fill_bytes(raw.as_mut());
-                let hex = encode_hex_key(&raw);
-                entry
-                    .set_password(&hex)
-                    .map_err(|error| DbError::KeyStorage(error.to_string()))?;
-                Ok(raw)
-            }
+            Ok(hex_key) => decode_hex_key(&Zeroizing::new(hex_key)).map(Some),
+            Err(keyring::Error::NoEntry) => Ok(None),
             Err(error) => Err(DbError::KeyStorage(error.to_string())),
+        }
+    }
+
+    fn store_key(&self, key: &[u8; 32]) -> Result<(), DbError> {
+        let hex = encode_hex_key(key);
+        Self::entry()?
+            .set_password(&hex)
+            .map_err(|error| DbError::KeyStorage(error.to_string()))
+    }
+
+    fn self_test(&self) -> Result<(), DbError> {
+        let account = format!("db-storage-probe-{}", uuid::Uuid::new_v4());
+        let entry = keyring::Entry::new(DB_KEY_SERVICE, &account)
+            .map_err(|error| DbError::KeyStorage(error.to_string()))?;
+        let mut probe = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(probe.as_mut());
+        let secret = encode_hex_key(&probe);
+        entry
+            .set_password(&secret)
+            .map_err(|error| DbError::KeyStorage(error.to_string()))?;
+        let read_result = entry
+            .get_password()
+            .map_err(|error| DbError::KeyStorage(error.to_string()));
+        let delete_result = entry
+            .delete_credential()
+            .or_else(|error| match error {
+                keyring::Error::NoEntry => Ok(()),
+                error => Err(error),
+            })
+            .map_err(|error| DbError::KeyStorage(error.to_string()));
+        let read_back = Zeroizing::new(read_result?);
+        delete_result?;
+        if read_back.as_str() != secret.as_str() {
+            return Err(DbError::KeyStorage(
+                "secure storage probe did not round-trip".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn backend_name(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        {
+            "Linux Secret Service"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "Windows Credential Store"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "macOS Keychain"
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        {
+            "platform keyring"
         }
     }
 }
 
 #[derive(Default)]
-pub struct DbRuntime(Mutex<Option<Connection>>);
+struct DbRuntimeInner {
+    conn: Option<Connection>,
+    status: DbOpenStatus,
+}
+
+impl Default for DbOpenStatus {
+    fn default() -> Self {
+        Self {
+            state: DbOpenState::Unopened,
+            detail: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DbRuntime(Mutex<DbRuntimeInner>);
 
 impl DbRuntime {
     pub fn open_if_needed(&self, path: &Path, key_store: &dyn DbKeyStore) -> Result<(), DbError> {
         let mut guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
-        if guard.is_some() {
+        if guard.conn.is_some() {
             return Ok(());
         }
-        let key = key_store.load_or_create_key()?;
-        let conn = open_or_create(path, &key)?;
-        *guard = Some(conn);
-        Ok(())
+        if guard.status.state != DbOpenState::Unopened {
+            return Err(DbError::CachedOpenFailure(
+                guard
+                    .status
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| state_message(guard.status.state).to_string()),
+            ));
+        }
+
+        match open_database(path, key_store) {
+            Ok((conn, state)) => {
+                guard.conn = Some(conn);
+                guard.status = DbOpenStatus {
+                    state,
+                    detail: None,
+                };
+                Ok(())
+            }
+            Err((state, detail)) => {
+                guard.status = DbOpenStatus {
+                    state,
+                    detail: Some(detail.clone()),
+                };
+                Err(DbError::CachedOpenFailure(detail))
+            }
+        }
+    }
+
+    pub fn status(&self) -> Result<DbOpenStatus, DbError> {
+        let guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
+        Ok(guard.status.clone())
+    }
+
+    pub fn retry_open(&self, path: &Path, key_store: &dyn DbKeyStore) -> Result<(), DbError> {
+        {
+            let mut guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
+            if guard.conn.is_some() {
+                return Ok(());
+            }
+            guard.status = DbOpenStatus::default();
+        }
+        self.open_if_needed(path, key_store)
+    }
+
+    pub fn move_aside_and_start_fresh(
+        &self,
+        path: &Path,
+        key_store: &dyn DbKeyStore,
+    ) -> Result<PathBuf, DbError> {
+        {
+            let guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
+            if guard.conn.is_some()
+                || !matches!(
+                    guard.status.state,
+                    DbOpenState::KeyMissing
+                        | DbOpenState::WrongKey
+                        | DbOpenState::NotEncrypted
+                        | DbOpenState::Corrupt
+                        | DbOpenState::OpenFailed
+                )
+            {
+                return Err(DbError::CachedOpenFailure(
+                    "database is not in a recoverable failed state".to_string(),
+                ));
+            }
+        }
+
+        let backup_path = self
+            .archive_database_for_restore(path)?
+            .ok_or_else(|| DbError::CachedOpenFailure("database file is missing".to_string()))?;
+        self.open_if_needed(path, key_store)?;
+        Ok(backup_path)
+    }
+
+    pub fn archive_database_for_restore(
+        &self,
+        path: &Path,
+    ) -> Result<Option<PathBuf>, DbError> {
+        {
+            let mut guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
+            guard.conn = None;
+            guard.status = DbOpenStatus::default();
+        }
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut backup_name = path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("vault.db"))
+            .to_os_string();
+        backup_name.push(format!(".damaged-{suffix}"));
+        let backup_path = path.with_file_name(backup_name);
+        if !path.exists() {
+            return Ok(None);
+        }
+        for sidecar in ["-wal", "-shm"] {
+            let mut sidecar_name = path.as_os_str().to_os_string();
+            sidecar_name.push(sidecar);
+            let sidecar_path = PathBuf::from(sidecar_name);
+            if sidecar_path.exists() {
+                let mut backup_sidecar_name = backup_path.as_os_str().to_os_string();
+                backup_sidecar_name.push(sidecar);
+                let backup_sidecar = PathBuf::from(backup_sidecar_name);
+                std::fs::rename(sidecar_path, backup_sidecar)?;
+            }
+        }
+        std::fs::rename(path, &backup_path)?;
+        {
+            let mut guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
+            guard.status = DbOpenStatus::default();
+        }
+        Ok(Some(backup_path))
     }
 
     pub fn sync_status(&self) -> Result<SyncStatusRecord, DbError> {
         let guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
-        let conn = guard.as_ref().ok_or(DbError::LockUnavailable)?;
+        let conn = guard.conn.as_ref().ok_or(DbError::LockUnavailable)?;
         query_sync_status(conn)
     }
 
     pub fn list_files(&self) -> Result<Vec<FileRecord>, DbError> {
         let guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
-        let conn = guard.as_ref().ok_or(DbError::LockUnavailable)?;
+        let conn = guard.conn.as_ref().ok_or(DbError::LockUnavailable)?;
         query_files(conn)
     }
 
@@ -203,9 +406,164 @@ impl DbRuntime {
         F: FnOnce(&Connection) -> Result<R, DbError>,
     {
         let guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
-        let conn = guard.as_ref().ok_or(DbError::LockUnavailable)?;
+        let conn = guard.conn.as_ref().ok_or(DbError::LockUnavailable)?;
         f(conn)
     }
+}
+
+fn state_message(state: DbOpenState) -> &'static str {
+    match state {
+        DbOpenState::Unopened => "database has not been opened",
+        DbOpenState::Ready => "database is ready",
+        DbOpenState::Fresh => "a new database was created",
+        DbOpenState::KeyMissing => "database exists but its encryption key is missing",
+        DbOpenState::WrongKey => "database does not authenticate with the stored key",
+        DbOpenState::NotEncrypted => "database file is not SQLCipher-encrypted",
+        DbOpenState::Corrupt => "database integrity check failed",
+        DbOpenState::SecureStorageUnavailable => "secure storage is unavailable",
+        DbOpenState::OpenFailed => "database could not be opened",
+    }
+}
+
+fn open_database(
+    path: &Path,
+    key_store: &dyn DbKeyStore,
+) -> Result<(Connection, DbOpenState), (DbOpenState, String)> {
+    let exists = match path.try_exists() {
+        Ok(exists) => exists,
+        Err(error) => {
+            return Err((DbOpenState::OpenFailed, error.to_string()));
+        }
+    };
+    let header = if exists {
+        match std::fs::File::open(path).and_then(|mut file| {
+            use std::io::Read;
+            let mut header = [0u8; 16];
+            file.read_exact(&mut header)?;
+            Ok(header)
+        }) {
+            Ok(bytes) => Some(bytes == *b"SQLite format 3\0"),
+            Err(error) => return Err((DbOpenState::OpenFailed, error.to_string())),
+        }
+    } else {
+        None
+    };
+    let key_status = if !exists {
+        "database file does not exist"
+    } else if header == Some(true) {
+        "plaintext SQLite header detected"
+    } else {
+        "key lookup pending"
+    };
+    log_db_diagnostics(path, key_store.backend_name(), key_status);
+
+    if let Err(error) = key_store.self_test() {
+        let detail = format!("secure storage unavailable: {error}");
+        eprintln!("Vault Sync DB keyring self-test: failed");
+        return Err((DbOpenState::SecureStorageUnavailable, detail));
+    }
+    eprintln!("Vault Sync DB keyring self-test: passed");
+
+    if header == Some(true) {
+        return Err((
+            DbOpenState::NotEncrypted,
+            state_message(DbOpenState::NotEncrypted).to_string(),
+        ));
+    }
+
+    let key = match key_store.load_key() {
+        Ok(Some(key)) => {
+            eprintln!("Vault Sync DB keyring result: loaded existing key");
+            key
+        }
+        Ok(None) if exists => {
+            eprintln!("Vault Sync DB keyring result: missing key for existing database");
+            return Err((
+                DbOpenState::KeyMissing,
+                state_message(DbOpenState::KeyMissing).to_string(),
+            ));
+        }
+        Ok(None) => {
+            eprintln!("Vault Sync DB keyring result: generated key for new database");
+            let mut key = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(key.as_mut());
+            if let Err(error) = key_store.store_key(&key) {
+                return Err((
+                    DbOpenState::SecureStorageUnavailable,
+                    format!("secure storage unavailable: {error}"),
+                ));
+            }
+            key
+        }
+        Err(error) => {
+            eprintln!("Vault Sync DB keyring result: lookup failed");
+            return Err((
+                DbOpenState::SecureStorageUnavailable,
+                format!("secure storage unavailable: {error}"),
+            ));
+        }
+    };
+
+    match open_or_create(path, &key) {
+        Ok(conn) => Ok((
+            conn,
+            if exists {
+                DbOpenState::Ready
+            } else {
+                DbOpenState::Fresh
+            },
+        )),
+        Err(error) => {
+            let state = match &error {
+                DbError::Open(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::NotADatabase =>
+                {
+                    DbOpenState::WrongKey
+                }
+                DbError::Integrity(detail) if detail.contains("unreadable with the current key") => {
+                    DbOpenState::WrongKey
+                }
+                DbError::Integrity(_) | DbError::Migrate(_) => DbOpenState::Corrupt,
+                _ => DbOpenState::OpenFailed,
+            };
+            Err((state, format!("{}: {error}", state_message(state))))
+        }
+    }
+}
+
+fn log_db_diagnostics(path: &Path, backend: &str, key_status: &str) {
+    let absolute_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let metadata = std::fs::metadata(path).ok();
+    let size = metadata.as_ref().map(|m| m.len().to_string()).unwrap_or_else(|| "missing".to_string());
+    let modified = metadata
+        .and_then(|m| m.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let header = std::fs::File::open(path)
+        .ok()
+        .and_then(|mut file| {
+            use std::io::Read;
+            let mut bytes = [0u8; 16];
+            file.read_exact(&mut bytes).ok().map(|_| bytes)
+        })
+        .map(|bytes| {
+            if &bytes == b"SQLite format 3\0" {
+                "plaintext-sqlite"
+            } else {
+                "non-plaintext-header"
+            }
+        })
+        .unwrap_or("missing-or-unreadable");
+    eprintln!(
+        "Vault Sync DB diagnostics: backend={backend}; mock_or_in_memory={}; path={}; size={size}; modified_unix_ms={modified}; header={header}; key_status={key_status}",
+        cfg!(not(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos"
+        ))),
+        absolute_path.display()
+    );
 }
 
 pub fn open_or_create(path: &Path, key: &[u8; 32]) -> Result<Connection, DbError> {
@@ -214,14 +572,25 @@ pub fn open_or_create(path: &Path, key: &[u8; 32]) -> Result<Connection, DbError
     }
     let mut conn = Connection::open(path)?;
     apply_sqlcipher_key(&conn, key)?;
-    apply_pragmas(&conn)?;
     verify_integrity(&conn)?;
+    apply_pragmas(&conn)?;
     migrations().to_latest(&mut conn)?;
     Ok(conn)
 }
 
 pub fn verify_integrity(conn: &Connection) -> Result<(), DbError> {
-    let result: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+    let result: String = conn
+        .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+        .map_err(|error| match error {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::NotADatabase =>
+            {
+                DbError::Integrity(
+                    "database is unreadable with the current key; it may be damaged".to_string(),
+                )
+            }
+            error => DbError::Open(error),
+        })?;
     if result.eq_ignore_ascii_case("ok") {
         Ok(())
     } else {
@@ -481,6 +850,13 @@ fn apply_sqlcipher_key(conn: &Connection, key: &[u8; 32]) -> Result<(), DbError>
     let hex = encode_hex_key(key);
     let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex.as_str()));
     conn.execute_batch(&pragma)?;
+    conn.execute_batch(
+        "PRAGMA cipher_compatibility = 4;
+         PRAGMA cipher_page_size = 4096;
+         PRAGMA kdf_iter = 256000;
+         PRAGMA cipher_hmac_algorithm = HMAC_SHA512;
+         PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;",
+    )?;
     let cipher_version: String = conn.query_row("PRAGMA cipher_version;", [], |row| row.get(0))?;
     if cipher_version.trim().is_empty() {
         return Err(DbError::Integrity("SQLCipher is not active".to_string()));
@@ -522,14 +898,116 @@ fn decode_hex_key(hex: &str) -> Result<Zeroizing<[u8; 32]>, DbError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{open_or_create, query_files, query_sync_status, DbKeyStore, DbRuntime};
+    use super::{
+        open_or_create, query_files, query_sync_status, CredentialManagerDbKeyStore, DbKeyStore,
+        DbOpenState, DbRuntime, DB_KEY_SERVICE,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
     use zeroize::Zeroizing;
 
     struct StaticKeyStore([u8; 32]);
 
     impl DbKeyStore for StaticKeyStore {
-        fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, super::DbError> {
-            Ok(Zeroizing::new(self.0))
+        fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, super::DbError> {
+            Ok(Some(Zeroizing::new(self.0)))
+        }
+
+        fn store_key(&self, _key: &[u8; 32]) -> Result<(), super::DbError> {
+            Ok(())
+        }
+
+        fn self_test(&self) -> Result<(), super::DbError> {
+            Ok(())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    struct TestKeyStore {
+        key: Mutex<Option<[u8; 32]>>,
+        loads: AtomicUsize,
+        stores: AtomicUsize,
+        tests: AtomicUsize,
+    }
+
+    struct ScopedNativeKeyStore {
+        entry: keyring::Entry,
+    }
+
+    impl ScopedNativeKeyStore {
+        fn new() -> Result<Self, super::DbError> {
+            let service = format!("{DB_KEY_SERVICE}.test");
+            let account = format!("db-key-{}", uuid::Uuid::new_v4());
+            let entry = keyring::Entry::new(&service, &account)
+                .map_err(|error| super::DbError::KeyStorage(error.to_string()))?;
+            Ok(Self { entry })
+        }
+    }
+
+    impl DbKeyStore for ScopedNativeKeyStore {
+        fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, super::DbError> {
+            match self.entry.get_password() {
+                Ok(value) => super::decode_hex_key(&Zeroizing::new(value)).map(Some),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(error) => Err(super::DbError::KeyStorage(error.to_string())),
+            }
+        }
+
+        fn store_key(&self, key: &[u8; 32]) -> Result<(), super::DbError> {
+            let hex = super::encode_hex_key(key);
+            self.entry
+                .set_password(&hex)
+                .map_err(|error| super::DbError::KeyStorage(error.to_string()))
+        }
+
+        fn self_test(&self) -> Result<(), super::DbError> {
+            CredentialManagerDbKeyStore.self_test()
+        }
+
+        fn backend_name(&self) -> &'static str {
+            CredentialManagerDbKeyStore.backend_name()
+        }
+    }
+
+    impl Drop for ScopedNativeKeyStore {
+        fn drop(&mut self) {
+            let _ = self.entry.delete_credential();
+        }
+    }
+
+    impl TestKeyStore {
+        fn new(key: Option<[u8; 32]>) -> Self {
+            Self {
+                key: Mutex::new(key),
+                loads: AtomicUsize::new(0),
+                stores: AtomicUsize::new(0),
+                tests: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DbKeyStore for TestKeyStore {
+        fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, super::DbError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.key.lock().expect("test key lock").map(Zeroizing::new))
+        }
+
+        fn store_key(&self, key: &[u8; 32]) -> Result<(), super::DbError> {
+            self.stores.fetch_add(1, Ordering::SeqCst);
+            *self.key.lock().expect("test key lock") = Some(*key);
+            Ok(())
+        }
+
+        fn self_test(&self) -> Result<(), super::DbError> {
+            self.tests.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "test persistent backend"
         }
     }
 
@@ -551,7 +1029,10 @@ mod tests {
 
         let raw_bytes = std::fs::read(&db_path).expect("read db file");
         assert!(!raw_bytes.starts_with(b"SQLite format 3"));
-        assert!(open_or_create(&db_path, &key_b).is_err());
+        assert!(matches!(
+            open_or_create(&db_path, &key_b),
+            Err(super::DbError::Integrity(_))
+        ));
 
         let reopened = open_or_create(&db_path, &key_a).expect("reopen with key A");
         let files = query_files(&reopened).expect("query files");
@@ -571,10 +1052,226 @@ mod tests {
         let runtime = DbRuntime::default();
         let store = StaticKeyStore([0xABu8; 32]);
 
+        assert_eq!(
+            runtime.status().expect("initial status").state,
+            DbOpenState::Unopened
+        );
         runtime.open_if_needed(&db_path, &store).expect("open");
+        assert_eq!(runtime.status().expect("status").state, DbOpenState::Fresh);
         let status = runtime.sync_status().expect("status");
         assert_eq!(status.state, "idle");
         assert_eq!(status.pending_changes, 0);
         assert!(runtime.list_files().expect("list").is_empty());
+    }
+
+    #[test]
+    fn db_key_persists_across_runtime_instances() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        let native_store = ScopedNativeKeyStore::new();
+        if let Ok(native_store) = native_store {
+            if native_store.self_test().is_ok() {
+                let first_launch = DbRuntime::default();
+                first_launch
+                    .open_if_needed(&path, &native_store)
+                    .expect("first native-backed open");
+                assert_eq!(
+                    first_launch.status().expect("status").state,
+                    DbOpenState::Fresh
+                );
+                drop(first_launch);
+                let second_launch = DbRuntime::default();
+                second_launch
+                    .open_if_needed(&path, &native_store)
+                    .expect("second native-backed open");
+                assert_eq!(
+                    second_launch.status().expect("status").state,
+                    DbOpenState::Ready
+                );
+                return;
+            }
+        }
+
+        let key_store = TestKeyStore::new(None);
+        let first_launch = DbRuntime::default();
+        first_launch
+            .open_if_needed(&path, &key_store)
+            .expect("first fake-backed open");
+        assert_eq!(
+            first_launch.status().expect("status").state,
+            DbOpenState::Fresh
+        );
+        drop(first_launch);
+        let second_launch = DbRuntime::default();
+        second_launch
+            .open_if_needed(&path, &key_store)
+            .expect("second fake-backed open");
+        assert_eq!(
+            second_launch.status().expect("status").state,
+            DbOpenState::Ready
+        );
+        assert_eq!(key_store.stores.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn existing_database_without_key_is_key_missing_not_rekeyed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        open_or_create(&path, &[0x15; 32]).expect("create fixture");
+        let key_store = TestKeyStore::new(None);
+        let runtime = DbRuntime::default();
+        assert!(runtime.open_if_needed(&path, &key_store).is_err());
+        assert_eq!(
+            runtime.status().expect("status").state,
+            DbOpenState::KeyMissing
+        );
+        assert_eq!(key_store.stores.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wrong_key_is_reported_without_replacing_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        open_or_create(&path, &[0x21; 32]).expect("create fixture");
+        let original = std::fs::read(&path).expect("read fixture");
+        let runtime = DbRuntime::default();
+        runtime
+            .open_if_needed(&path, &TestKeyStore::new(Some([0x22; 32])))
+            .expect_err("wrong key");
+        assert_eq!(runtime.status().expect("status").state, DbOpenState::WrongKey);
+        assert_eq!(std::fs::read(&path).expect("read unchanged"), original);
+    }
+
+    #[test]
+    fn plaintext_database_is_detected_before_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        std::fs::write(&path, b"SQLite format 3\0plaintext").expect("write fixture");
+        let runtime = DbRuntime::default();
+        runtime
+            .open_if_needed(&path, &TestKeyStore::new(None))
+            .expect_err("plaintext database");
+        assert_eq!(
+            runtime.status().expect("status").state,
+            DbOpenState::NotEncrypted
+        );
+    }
+
+    #[test]
+    fn corruption_after_successful_key_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        open_or_create(&path, &[0x31; 32]).expect("create fixture");
+        let mut bytes = std::fs::read(&path).expect("read fixture");
+        let damaged_at = 4096 + 80;
+        bytes[damaged_at] ^= 0xFF;
+        std::fs::write(&path, bytes).expect("damage page");
+        let runtime = DbRuntime::default();
+        runtime
+            .open_if_needed(&path, &TestKeyStore::new(Some([0x31; 32])))
+            .expect_err("corrupted database");
+        assert_eq!(runtime.status().expect("status").state, DbOpenState::Corrupt);
+    }
+
+    #[test]
+    fn failed_open_is_cached_until_explicit_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        open_or_create(&path, &[0x41; 32]).expect("create fixture");
+        let key_store = TestKeyStore::new(Some([0x42; 32]));
+        let runtime = DbRuntime::default();
+        runtime.open_if_needed(&path, &key_store).expect_err("wrong key");
+        runtime.open_if_needed(&path, &key_store).expect_err("cached failure");
+        assert_eq!(key_store.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(key_store.tests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_open_attempts_are_serialized_to_one_attempt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = Arc::new(dir.path().join("vault.db"));
+        let runtime = Arc::new(DbRuntime::default());
+        let key_store = Arc::new(TestKeyStore::new(None));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = Arc::clone(&path);
+                let runtime = Arc::clone(&runtime);
+                let key_store = Arc::clone(&key_store);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    runtime.open_if_needed(&path, key_store.as_ref())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("thread").expect("open");
+        }
+        assert_eq!(key_store.tests.load(Ordering::SeqCst), 1);
+        assert_eq!(key_store.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(key_store.stores.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn secure_storage_self_test_failure_blocks_database_creation() {
+        struct FailingStore;
+        impl DbKeyStore for FailingStore {
+            fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, super::DbError> {
+                panic!("key lookup must not follow failed self-test");
+            }
+            fn store_key(&self, _key: &[u8; 32]) -> Result<(), super::DbError> {
+                panic!("key storage must not follow failed self-test");
+            }
+            fn self_test(&self) -> Result<(), super::DbError> {
+                Err(super::DbError::KeyStorage("probe failed".to_string()))
+            }
+            fn backend_name(&self) -> &'static str {
+                "failing test backend"
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        let runtime = DbRuntime::default();
+        runtime.open_if_needed(&path, &FailingStore).expect_err("storage unavailable");
+        assert_eq!(
+            runtime.status().expect("status").state,
+            DbOpenState::SecureStorageUnavailable
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn filesystem_open_failure_has_its_own_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let non_directory = dir.path().join("file");
+        std::fs::write(&non_directory, b"block").expect("write blocker");
+        let path = non_directory.join("vault.db");
+        let runtime = DbRuntime::default();
+        runtime
+            .open_if_needed(&path, &TestKeyStore::new(None))
+            .expect_err("open failure");
+        assert_eq!(
+            runtime.status().expect("status").state,
+            DbOpenState::OpenFailed
+        );
+    }
+
+    #[test]
+    fn move_aside_preserves_old_database_and_creates_a_fresh_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        open_or_create(&path, &[0x51; 32]).expect("create fixture");
+        let original = std::fs::read(&path).expect("read fixture");
+        let key_store = TestKeyStore::new(Some([0x52; 32]));
+        let runtime = DbRuntime::default();
+        runtime.open_if_needed(&path, &key_store).expect_err("wrong key");
+        let archived = runtime
+            .move_aside_and_start_fresh(&path, &key_store)
+            .expect("move aside");
+        assert_eq!(runtime.status().expect("status").state, DbOpenState::Fresh);
+        assert_eq!(std::fs::read(archived).expect("read archived"), original);
+        assert!(path.exists());
     }
 }

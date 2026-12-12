@@ -5,6 +5,7 @@ use base64::Engine;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use reqwest::Client;
+use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
@@ -37,6 +38,10 @@ pub enum AuthError {
     AuthorizationDenied,
     #[error("OAuth token exchange failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error(
+        "Google rejected the OAuth token request (HTTP {status}, error: {code}). The OAuth error code is Google's response; it does not by itself identify the cause."
+    )]
+    TokenRejected { status: u16, code: &'static str },
     #[error("OAuth response was invalid")]
     InvalidTokenResponse,
     #[error("stored authentication is unavailable")]
@@ -247,8 +252,8 @@ impl GoogleOAuthClient {
                 ("redirect_uri", redirect_uri),
             ])
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let response = ensure_token_success(response).await?;
         parse_token_response(response.json::<TokenResponse>().await?)
     }
 
@@ -262,13 +267,51 @@ impl GoogleOAuthClient {
                 ("refresh_token", refresh_token),
             ])
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let response = ensure_token_success(response).await?;
         let mut tokens = parse_token_response(response.json::<TokenResponse>().await?)?;
         if tokens.refresh_token.is_none() {
             tokens.refresh_token = Some(refresh_token.to_string());
         }
         Ok(tokens)
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenErrorResponse {
+    error: Option<String>,
+}
+
+async fn ensure_token_success(response: Response) -> Result<Response, AuthError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    let code = response
+        .json::<TokenErrorResponse>()
+        .await
+        .ok()
+        .and_then(|body| body.error)
+        .as_deref()
+        .and_then(known_token_error_code)
+        .unwrap_or("unknown");
+    Err(AuthError::TokenRejected {
+        status: status.as_u16(),
+        code,
+    })
+}
+
+fn known_token_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        "invalid_request" => Some("invalid_request"),
+        "invalid_client" => Some("invalid_client"),
+        "invalid_grant" => Some("invalid_grant"),
+        "unauthorized_client" => Some("unauthorized_client"),
+        "unsupported_grant_type" => Some("unsupported_grant_type"),
+        "invalid_scope" => Some("invalid_scope"),
+        "access_denied" => Some("access_denied"),
+        _ => None,
     }
 }
 
@@ -451,8 +494,8 @@ fn unix_time() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_callback, build_authorization_url, AuthError, AuthRuntime, AuthState,
-        GoogleOAuthClient, OAuthTokens, TokenStore, DRIVE_FILE_SCOPE,
+        accept_callback, build_authorization_url, known_token_error_code, AuthError, AuthRuntime,
+        AuthState, GoogleOAuthClient, OAuthTokens, TokenStore, DRIVE_FILE_SCOPE,
     };
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -550,6 +593,19 @@ mod tests {
         assert!(query.contains(&("code_challenge_method".into(), "S256".into())));
         assert!(query.contains(&("code_challenge".into(), challenge.into())));
         assert!(query.iter().all(|(name, _)| name != "client_secret"));
+    }
+
+    #[test]
+    fn token_errors_expose_only_known_error_codes() {
+        assert_eq!(
+            known_token_error_code("invalid_grant"),
+            Some("invalid_grant")
+        );
+        assert_eq!(
+            known_token_error_code("invalid_client"),
+            Some("invalid_client")
+        );
+        assert_eq!(known_token_error_code("sensitive-response-text"), None);
     }
 
     #[tokio::test]

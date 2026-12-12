@@ -29,6 +29,8 @@ Rust modules live in `src-tauri/src/`:
 - `lib.rs` registers managed state for `PendingVault`, `VaultSession`, `auth::AuthRuntime`, `db::DbRuntime`, and `sync::engine::SyncController`.
 - System tray (`Show Vault Sync` / `Quit`) minimizes the window on close and drains in-flight sync work (up to 10 s) on `Quit`.
 - `get_sync_status` and `list_files` initialize SQLCipher DB access via `DbRuntime::open_if_needed` and query `files`, `sync_queue`, and `sync_state`.
+- `DbRuntime` serializes first open and caches its state (`Unopened`, `Fresh`, `Ready`, `KeyMissing`, `WrongKey`, `NotEncrypted`, `Corrupt`, `SecureStorageUnavailable`, or `OpenFailed`). Failed opens are not retried by every UI command; the user can explicitly retry, restore, or move the existing DB aside after confirmation. The DB key is created only when the DB file is absent.
+- Persistent keyring backends are enabled per platform: Secret Service on Linux, Windows Credential Store on Windows, and Keychain on macOS. A random write/read/delete probe blocks DB startup if the selected backend is unavailable.
 
 ## Implemented through Phase 7
 

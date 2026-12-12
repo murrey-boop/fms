@@ -808,8 +808,20 @@ mod tests {
 
     struct StaticKeyStore;
     impl DbKeyStore for StaticKeyStore {
-        fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, db::DbError> {
-            Ok(Zeroizing::new([0x44u8; 32]))
+        fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, db::DbError> {
+            Ok(Some(Zeroizing::new([0x44u8; 32])))
+        }
+
+        fn store_key(&self, _key: &[u8; 32]) -> Result<(), db::DbError> {
+            Ok(())
+        }
+
+        fn self_test(&self) -> Result<(), db::DbError> {
+            Ok(())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "test"
         }
     }
 
