@@ -1,0 +1,1261 @@
+//! Single-flight sync engine, persistent queue recovery, and 9-row matrix runner.
+
+use crate::crypto::{self, FileMetadata};
+use crate::db::{self, DbRuntime, TrackedFile, UpsertTrackedFile};
+use crate::drive::{self, DriveApi, DriveObject};
+use crate::paths;
+use crate::sync::matrix::{decide_sync_action, is_mass_delete_triggered, LocalChange, RemoteChange, SyncAction};
+use crate::sync::{conflict_filename, hash_bytes, is_ignored_filename, Clock, SyncError, TrashHandler};
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tempfile::NamedTempFile;
+use tokio::sync::{watch, Mutex};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SyncReport {
+    pub uploaded: usize,
+    pub downloaded: usize,
+    pub conflicts: Vec<String>,
+    pub soft_deleted_remote: usize,
+    pub trashed_local: usize,
+    pub dropped: usize,
+    pub recovered_queue_items: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncOptions {
+    pub allow_mass_delete: bool,
+}
+
+pub struct SyncController {
+    single_flight: Mutex<()>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Default for SyncController {
+    fn default() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            single_flight: Mutex::new(()),
+            shutdown_tx,
+        }
+    }
+}
+
+impl SyncController {
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    pub async fn request_shutdown_and_wait(&self, max_wait: Duration) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(max_wait, self.single_flight.lock()).await;
+    }
+
+    pub async fn run_exclusive<F, Fut>(&self, work: F) -> Result<SyncReport, SyncError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<SyncReport, SyncError>>,
+    {
+        let _guard = self.single_flight.lock().await;
+        work().await
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LocalFileEntry {
+    abs_path: PathBuf,
+    size: i64,
+    mtime: i64,
+    hash: String,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteChangeEntry {
+    removed_or_trashed: bool,
+    object: Option<DriveObject>,
+}
+
+pub struct SyncContext<'a> {
+    pub file_wrap_key: &'a [u8; 32],
+    pub vault_folder_id: &'a str,
+    pub local_root: &'a Path,
+    pub pc_name: &'a str,
+    pub clock: &'a dyn Clock,
+    pub trash: &'a dyn TrashHandler,
+    pub options: SyncOptions,
+}
+
+struct PlannedSyncItem {
+    rel_path: String,
+    tracked: Option<TrackedFile>,
+    local: Option<LocalFileEntry>,
+    remote: Option<RemoteChangeEntry>,
+    action: SyncAction,
+}
+
+pub async fn run_sync_once<D: DriveApi>(
+    db: &DbRuntime,
+    drive: &D,
+    ctx: &SyncContext<'_>,
+) -> Result<SyncReport, SyncError> {
+    std::fs::create_dir_all(ctx.local_root)?;
+    let mut report = SyncReport {
+        recovered_queue_items: db.with_conn(db::reset_in_progress_queue)?,
+        ..Default::default()
+    };
+
+    // Replay any pending upload ops from interrupted sessions before scanning new diffs.
+    replay_pending_uploads(
+        db,
+        drive,
+        ctx.file_wrap_key,
+        ctx.vault_folder_id,
+        ctx.local_root,
+        ctx.clock,
+    )
+    .await?;
+
+    let local_files = scan_local_tree(ctx.local_root)?;
+    let tracked_files = db.with_conn(db::list_tracked_files)?;
+    let remote_changes = fetch_remote_changes(db, drive).await?;
+
+    let tracked_by_path: HashMap<String, TrackedFile> = tracked_files
+        .iter()
+        .cloned()
+        .map(|f| (f.rel_path.clone(), f))
+        .collect();
+    let tracked_by_remote: HashMap<String, TrackedFile> = tracked_files
+        .iter()
+        .filter_map(|f| f.remote_id.clone().map(|rid| (rid, f.clone())))
+        .collect();
+
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    all_paths.extend(local_files.keys().cloned());
+    all_paths.extend(tracked_by_path.keys().cloned());
+
+    // Include newly discovered remote objects not yet tracked locally.
+    let mut untracked_remote: Vec<DriveObject> = Vec::new();
+    for (remote_id, change) in &remote_changes {
+        if !tracked_by_remote.contains_key(remote_id) && !change.removed_or_trashed {
+            if let Some(obj) = &change.object {
+                if obj.name.ends_with(".vault") {
+                    untracked_remote.push(obj.clone());
+                }
+            }
+        }
+    }
+
+    // Plan actions and enforce mass-delete guard before mutating state.
+    let mut planned: Vec<PlannedSyncItem> = Vec::new();
+    let mut planned_delete_count = 0usize;
+
+    for rel_path in all_paths {
+        let tracked = tracked_by_path.get(&rel_path).cloned();
+        let local = local_files.get(&rel_path).cloned();
+        let remote = tracked
+            .as_ref()
+            .and_then(|t| t.remote_id.as_ref())
+            .and_then(|rid| remote_changes.get(rid))
+            .cloned();
+
+        let (local_state, remote_state, same_hash) =
+            classify_pair(tracked.as_ref(), local.as_ref(), remote.as_ref());
+        let action = decide_sync_action(local_state, remote_state, same_hash);
+        if matches!(
+            action,
+            SyncAction::MarkDeletedInVault | SyncAction::SendLocalToTrash
+        ) {
+            planned_delete_count += 1;
+        }
+        planned.push(PlannedSyncItem {
+            rel_path,
+            tracked,
+            local,
+            remote,
+            action,
+        });
+    }
+
+    if !ctx.options.allow_mass_delete
+        && is_mass_delete_triggered(planned_delete_count, tracked_files.len())
+    {
+        return Err(SyncError::MassDeleteGuard {
+            delete_count: planned_delete_count,
+            total_count: tracked_files.len(),
+        });
+    }
+
+    let now = ctx.clock.now_unix();
+    let today = ctx.clock.today_yyyy_mm_dd();
+
+    for item in planned {
+        let rel_path = item.rel_path;
+        let tracked = item.tracked;
+        let local = item.local;
+        let remote = item.remote;
+        match item.action {
+            SyncAction::NoOp => {}
+            SyncAction::Upload | SyncAction::ReuploadOverRemoteDelete => {
+                if let Some(local_entry) = local {
+                    let object_uuid = tracked
+                        .as_ref()
+                        .and_then(|t| t.object_uuid.as_deref())
+                        .and_then(|u| Uuid::parse_str(u).ok())
+                        .unwrap_or_else(Uuid::new_v4);
+                    let next_version = tracked.as_ref().map(|t| t.version + 1).unwrap_or(1);
+                    upload_local_file(
+                        db,
+                        drive,
+                        ctx,
+                        &rel_path,
+                        &local_entry,
+                        object_uuid,
+                        next_version,
+                    )
+                    .await?;
+                    report.uploaded += 1;
+                }
+            }
+            SyncAction::Download | SyncAction::RestoreRemoteOverLocalDelete => {
+                if let Some(remote_obj) = remote.and_then(|r| r.object) {
+                    let next_version = tracked.as_ref().map(|t| t.version + 1).unwrap_or(1);
+                    download_remote_file(db, drive, ctx, &rel_path, &remote_obj, next_version)
+                        .await?;
+                    report.downloaded += 1;
+                }
+            }
+            SyncAction::UpdateBaseOnly => {
+                if let (Some(local_entry), Some(remote_obj)) = (local, remote.and_then(|r| r.object)) {
+                    let version = tracked.as_ref().map(|t| t.version).unwrap_or(1);
+                    let object_uuid = tracked
+                        .as_ref()
+                        .and_then(|t| t.object_uuid.clone())
+                        .or_else(|| uuid_from_object_name(&remote_obj.name));
+                    db.with_conn(|conn| {
+                        db::upsert_tracked_file(
+                            conn,
+                            &UpsertTrackedFile {
+                                rel_path: &rel_path,
+                                remote_id: Some(&remote_obj.id),
+                                object_uuid: object_uuid.as_deref(),
+                                size: Some(local_entry.size),
+                                mtime: Some(local_entry.mtime),
+                                base_hash: Some(&local_entry.hash),
+                                remote_md5: remote_obj.md5_checksum.as_deref(),
+                                remote_rev: remote_obj.head_revision_id.as_deref(),
+                                version,
+                                state: "synced",
+                                deleted_at: None,
+                                updated_at: now,
+                            },
+                        )
+                    })?;
+                }
+            }
+            SyncAction::KeepBothConflict => {
+                if let (Some(local_entry), Some(remote_obj)) = (local, remote.and_then(|r| r.object)) {
+                    let conflict_rel = conflict_filename(&rel_path, ctx.pc_name, &today);
+                    let conflict_abs = ctx.local_root.join(&conflict_rel);
+                    if let Some(parent) = conflict_abs.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(&local_entry.abs_path, &conflict_abs)?;
+
+                    let next_version = tracked.as_ref().map(|t| t.version + 1).unwrap_or(1);
+                    download_remote_file(db, drive, ctx, &rel_path, &remote_obj, next_version)
+                        .await?;
+
+                    let conflict_entry = LocalFileEntry {
+                        abs_path: conflict_abs,
+                        size: local_entry.size,
+                        mtime: local_entry.mtime,
+                        hash: local_entry.hash,
+                    };
+                    upload_local_file(
+                        db,
+                        drive,
+                        ctx,
+                        &conflict_rel,
+                        &conflict_entry,
+                        Uuid::new_v4(),
+                        1,
+                    )
+                    .await?;
+                    report.conflicts.push(conflict_rel);
+                    report.uploaded += 1;
+                    report.downloaded += 1;
+                }
+            }
+            SyncAction::MarkDeletedInVault => {
+                if let Some(t) = tracked {
+                    if let Some(rid) = t.remote_id.as_deref() {
+                        drive.trash(rid).await?;
+                    }
+                    db.with_conn(|conn| {
+                        db::upsert_tracked_file(
+                            conn,
+                            &UpsertTrackedFile {
+                                rel_path: &rel_path,
+                                remote_id: t.remote_id.as_deref(),
+                                object_uuid: t.object_uuid.as_deref(),
+                                size: t.size,
+                                mtime: t.mtime,
+                                base_hash: t.base_hash.as_deref(),
+                                remote_md5: t.remote_md5.as_deref(),
+                                remote_rev: t.remote_rev.as_deref(),
+                                version: t.version,
+                                state: "deleted",
+                                deleted_at: Some(now),
+                                updated_at: now,
+                            },
+                        )
+                    })?;
+                    report.soft_deleted_remote += 1;
+                }
+            }
+            SyncAction::SendLocalToTrash => {
+                if let Some(local_entry) = local {
+                    ctx.trash.trash_file(&local_entry.abs_path)?;
+                }
+                if let Some(t) = tracked {
+                    db.with_conn(|conn| {
+                        db::upsert_tracked_file(
+                            conn,
+                            &UpsertTrackedFile {
+                                rel_path: &rel_path,
+                                remote_id: t.remote_id.as_deref(),
+                                object_uuid: t.object_uuid.as_deref(),
+                                size: t.size,
+                                mtime: t.mtime,
+                                base_hash: t.base_hash.as_deref(),
+                                remote_md5: t.remote_md5.as_deref(),
+                                remote_rev: t.remote_rev.as_deref(),
+                                version: t.version,
+                                state: "deleted",
+                                deleted_at: Some(now),
+                                updated_at: now,
+                            },
+                        )
+                    })?;
+                }
+                report.trashed_local += 1;
+            }
+            SyncAction::DropMapping => {
+                db.with_conn(|conn| db::delete_tracked_file(conn, &rel_path))?;
+                report.dropped += 1;
+            }
+        }
+    }
+
+    // Download newly discovered untracked remote objects.
+    for remote_obj in untracked_remote {
+        let ciphertext = drive.download(&remote_obj.id).await?;
+        let decrypted = crypto::decrypt_file(
+            ctx.file_wrap_key,
+            &crypto::EncryptedVaultFile { bytes: ciphertext },
+        )?;
+        let safe_rel = paths::sanitize_relative_path(&decrypted.metadata.rel_path)?;
+        let actual_hash = hash_bytes(&decrypted.plaintext);
+        if actual_hash != decrypted.metadata.plaintext_hash {
+            return Err(SyncError::Crypto(crypto::CryptoError::Aead));
+        }
+        let target_path = ctx.local_root.join(&safe_rel);
+        write_atomic_file(&target_path, &decrypted.plaintext)?;
+        db.with_conn(|conn| {
+            db::upsert_tracked_file(
+                conn,
+                &UpsertTrackedFile {
+                    rel_path: &safe_rel,
+                    remote_id: Some(&remote_obj.id),
+                    object_uuid: uuid_from_object_name(&remote_obj.name).as_deref(),
+                    size: Some(decrypted.metadata.size as i64),
+                    mtime: Some(decrypted.metadata.plaintext_mtime),
+                    base_hash: Some(&actual_hash),
+                    remote_md5: remote_obj.md5_checksum.as_deref(),
+                    remote_rev: remote_obj.head_revision_id.as_deref(),
+                    version: 1,
+                    state: "synced",
+                    deleted_at: None,
+                    updated_at: now,
+                },
+            )
+        })?;
+        report.downloaded += 1;
+    }
+
+    db.with_conn(|conn| db::set_sync_state(conn, "last_sync_at", &now.to_string()))?;
+    Ok(report)
+}
+
+async fn replay_pending_uploads<D: DriveApi>(
+    db: &DbRuntime,
+    drive: &D,
+    file_wrap_key: &[u8; 32],
+    vault_folder_id: &str,
+    local_root: &Path,
+    clock: &dyn Clock,
+) -> Result<(), SyncError> {
+    let now = clock.now_unix();
+    let pending = db.with_conn(|conn| db::list_pending_queue(conn, now))?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let tracked = db.with_conn(db::list_tracked_files)?;
+    let by_id: HashMap<i64, TrackedFile> = tracked.into_iter().map(|f| (f.id, f)).collect();
+
+    for item in pending {
+        if item.op != "upload" {
+            continue;
+        }
+        let Some(file_id) = item.file_id else {
+            db.with_conn(|conn| db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None))?;
+            continue;
+        };
+        let Some(file) = by_id.get(&file_id) else {
+            db.with_conn(|conn| db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None))?;
+            continue;
+        };
+
+        // Check idempotency tag on Drive before uploading again.
+        if let Some(existing) = drive.find_by_op_id(vault_folder_id, &item.op_id).await? {
+            let local_path = local_root.join(&file.rel_path);
+            let hash = if local_path.exists() {
+                Some(hash_bytes(&std::fs::read(&local_path)?))
+            } else {
+                file.base_hash.clone()
+            };
+            db.with_conn(|conn| {
+                db::upsert_tracked_file(
+                    conn,
+                    &UpsertTrackedFile {
+                        rel_path: &file.rel_path,
+                        remote_id: Some(&existing.id),
+                        object_uuid: uuid_from_object_name(&existing.name).as_deref(),
+                        size: file.size,
+                        mtime: file.mtime,
+                        base_hash: hash.as_deref(),
+                        remote_md5: existing.md5_checksum.as_deref(),
+                        remote_rev: existing.head_revision_id.as_deref(),
+                        version: file.version,
+                        state: "synced",
+                        deleted_at: None,
+                        updated_at: now,
+                    },
+                )?;
+                db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None)
+            })?;
+            continue;
+        }
+
+        let local_path = local_root.join(&file.rel_path);
+        if !local_path.exists() {
+            db.with_conn(|conn| db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None))?;
+            continue;
+        }
+        let bytes = std::fs::read(&local_path)?;
+        let hash = hash_bytes(&bytes);
+        let object_uuid = file
+            .object_uuid
+            .as_deref()
+            .and_then(|u| Uuid::parse_str(u).ok())
+            .unwrap_or_else(Uuid::new_v4);
+        let metadata = FileMetadata {
+            rel_path: file.rel_path.clone(),
+            original_name: Path::new(&file.rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string(),
+            size: bytes.len() as u64,
+            plaintext_mtime: file.mtime.unwrap_or(now),
+            plaintext_hash: hash.clone(),
+        };
+        let encrypted = crypto::encrypt_file(file_wrap_key, &metadata, &bytes)?;
+        let uploaded = drive::upload_encrypted_object(
+            drive,
+            object_uuid,
+            vault_folder_id.to_string(),
+            item.op_id.clone(),
+            encrypted.bytes,
+        )
+        .await?;
+        db.with_conn(|conn| {
+            db::upsert_tracked_file(
+                conn,
+                &UpsertTrackedFile {
+                    rel_path: &file.rel_path,
+                    remote_id: Some(&uploaded.id),
+                    object_uuid: Some(&object_uuid.to_string()),
+                    size: Some(bytes.len() as i64),
+                    mtime: file.mtime,
+                    base_hash: Some(&hash),
+                    remote_md5: uploaded.md5_checksum.as_deref(),
+                    remote_rev: uploaded.head_revision_id.as_deref(),
+                    version: file.version,
+                    state: "synced",
+                    deleted_at: None,
+                    updated_at: now,
+                },
+            )?;
+            db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None)
+        })?;
+    }
+    Ok(())
+}
+
+async fn upload_local_file<D: DriveApi>(
+    db: &DbRuntime,
+    drive: &D,
+    ctx: &SyncContext<'_>,
+    rel_path: &str,
+    local: &LocalFileEntry,
+    object_uuid: Uuid,
+    version: u64,
+) -> Result<DriveObject, SyncError> {
+    let now = ctx.clock.now_unix();
+    let op_id = Uuid::new_v4().to_string();
+    let file_id = db.with_conn(|conn| {
+        let fid = db::upsert_tracked_file(
+            conn,
+            &UpsertTrackedFile {
+                rel_path,
+                remote_id: None,
+                object_uuid: Some(&object_uuid.to_string()),
+                size: Some(local.size),
+                mtime: Some(local.mtime),
+                base_hash: Some(&local.hash),
+                remote_md5: None,
+                remote_rev: None,
+                version,
+                state: "dirty",
+                deleted_at: None,
+                updated_at: now,
+            },
+        )?;
+        let qid = db::enqueue_sync_op(conn, Some(fid), "upload", &op_id, None)?;
+        db::set_queue_status(conn, qid, "in_progress", 0, None, None, None)?;
+        Ok(fid)
+    })?;
+
+    let plaintext = std::fs::read(&local.abs_path)?;
+    let metadata = FileMetadata {
+        rel_path: rel_path.to_string(),
+        original_name: Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string(),
+        size: plaintext.len() as u64,
+        plaintext_mtime: local.mtime,
+        plaintext_hash: local.hash.clone(),
+    };
+    let encrypted = crypto::encrypt_file(ctx.file_wrap_key, &metadata, &plaintext)?;
+    let uploaded = drive::upload_encrypted_object(
+        drive,
+        object_uuid,
+        ctx.vault_folder_id.to_string(),
+        op_id.clone(),
+        encrypted.bytes,
+    )
+    .await?;
+
+    db.with_conn(|conn| {
+        db::upsert_tracked_file(
+            conn,
+            &UpsertTrackedFile {
+                rel_path,
+                remote_id: Some(&uploaded.id),
+                object_uuid: Some(&object_uuid.to_string()),
+                size: Some(local.size),
+                mtime: Some(local.mtime),
+                base_hash: Some(&local.hash),
+                remote_md5: uploaded.md5_checksum.as_deref(),
+                remote_rev: uploaded.head_revision_id.as_deref(),
+                version,
+                state: "synced",
+                deleted_at: None,
+                updated_at: now,
+            },
+        )?;
+        conn.execute(
+            "UPDATE sync_queue SET status = 'done' WHERE file_id = ?1 AND op_id = ?2",
+            rusqlite::params![file_id, op_id],
+        )?;
+        Ok(())
+    })?;
+    Ok(uploaded)
+}
+
+async fn download_remote_file<D: DriveApi>(
+    db: &DbRuntime,
+    drive: &D,
+    ctx: &SyncContext<'_>,
+    rel_path: &str,
+    remote_obj: &DriveObject,
+    version: u64,
+) -> Result<(), SyncError> {
+    let now = ctx.clock.now_unix();
+    let ciphertext = drive.download(&remote_obj.id).await?;
+    let decrypted = crypto::decrypt_file(
+        ctx.file_wrap_key,
+        &crypto::EncryptedVaultFile { bytes: ciphertext },
+    )?;
+    let actual_hash = hash_bytes(&decrypted.plaintext);
+    if actual_hash != decrypted.metadata.plaintext_hash {
+        return Err(SyncError::Crypto(crypto::CryptoError::Aead));
+    }
+    let target_path = ctx.local_root.join(rel_path);
+    write_atomic_file(&target_path, &decrypted.plaintext)?;
+    db.with_conn(|conn| {
+        db::upsert_tracked_file(
+            conn,
+            &UpsertTrackedFile {
+                rel_path,
+                remote_id: Some(&remote_obj.id),
+                object_uuid: uuid_from_object_name(&remote_obj.name).as_deref(),
+                size: Some(decrypted.metadata.size as i64),
+                mtime: Some(decrypted.metadata.plaintext_mtime),
+                base_hash: Some(&actual_hash),
+                remote_md5: remote_obj.md5_checksum.as_deref(),
+                remote_rev: remote_obj.head_revision_id.as_deref(),
+                version,
+                state: "synced",
+                deleted_at: None,
+                updated_at: now,
+            },
+        )
+    })?;
+    Ok(())
+}
+
+fn write_atomic_file(target_path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
+    let parent = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target_path).map_err(|e| SyncError::Io(e.error))?;
+    Ok(())
+}
+
+fn classify_pair(
+    tracked: Option<&TrackedFile>,
+    local: Option<&LocalFileEntry>,
+    remote: Option<&RemoteChangeEntry>,
+) -> (LocalChange, RemoteChange, bool) {
+    let Some(tracked) = tracked else {
+        return match (local, remote) {
+            (Some(_), None) => (LocalChange::Changed, RemoteChange::Unchanged, false),
+            _ => (LocalChange::Unchanged, RemoteChange::Unchanged, false),
+        };
+    };
+
+    let local_change = match local {
+        Some(entry) => {
+            if tracked.base_hash.as_deref() == Some(entry.hash.as_str()) {
+                LocalChange::Unchanged
+            } else {
+                LocalChange::Changed
+            }
+        }
+        None => {
+            if tracked.deleted_at.is_some() {
+                LocalChange::Unchanged
+            } else {
+                LocalChange::Deleted
+            }
+        }
+    };
+
+    let remote_change = match remote {
+        Some(change) => {
+            if change.removed_or_trashed {
+                RemoteChange::Deleted
+            } else if let Some(obj) = &change.object {
+                let rev_same = tracked.remote_rev.is_some()
+                    && tracked.remote_rev == obj.head_revision_id;
+                let md5_same = tracked.remote_md5.is_some()
+                    && tracked.remote_md5 == obj.md5_checksum;
+                if rev_same || md5_same {
+                    RemoteChange::Unchanged
+                } else {
+                    RemoteChange::Changed
+                }
+            } else {
+                RemoteChange::Unchanged
+            }
+        }
+        None => RemoteChange::Unchanged,
+    };
+
+    (local_change, remote_change, false)
+}
+
+async fn fetch_remote_changes<D: DriveApi>(
+    db: &DbRuntime,
+    drive: &D,
+) -> Result<HashMap<String, RemoteChangeEntry>, SyncError> {
+    let mut token = match db.with_conn(|conn| db::get_sync_state(conn, "changes_page_token"))? {
+        Some(tok) => tok,
+        None => {
+            let start = drive.get_start_page_token().await?;
+            db.with_conn(|conn| db::set_sync_state(conn, "changes_page_token", &start))?;
+            start
+        }
+    };
+
+    let mut out = HashMap::new();
+    loop {
+        let page = drive.list_changes(&token).await?;
+        for ch in page.changes {
+            let removed_or_trashed = ch.removed || ch.file.as_ref().is_some_and(|f| f.trashed);
+            out.insert(
+                ch.file_id,
+                RemoteChangeEntry {
+                    removed_or_trashed,
+                    object: ch.file,
+                },
+            );
+        }
+        if let Some(next) = page.next_page_token {
+            token = next;
+        } else {
+            if let Some(new_start) = page.new_start_page_token {
+                db.with_conn(|conn| {
+                    db::set_sync_state(conn, "changes_page_token", &new_start)
+                })?;
+            }
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn scan_local_tree(root: &Path) -> Result<HashMap<String, LocalFileEntry>, SyncError> {
+    let mut out = HashMap::new();
+    scan_dir(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn scan_dir(
+    root: &Path,
+    dir: &Path,
+    out: &mut HashMap<String, LocalFileEntry>,
+) -> Result<(), SyncError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_ignored_filename(&name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            scan_dir(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let safe_rel = paths::sanitize_relative_path(&rel_str)?;
+            let bytes = std::fs::read(&path)?;
+            let hash = hash_bytes(&bytes);
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            out.insert(
+                safe_rel,
+                LocalFileEntry {
+                    abs_path: path,
+                    size: bytes.len() as i64,
+                    mtime,
+                    hash,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn uuid_from_object_name(name: &str) -> Option<String> {
+    name.strip_suffix(".vault").map(ToString::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_sync_once, SyncContext, SyncController, SyncOptions};
+    use crate::crypto::{self, FileMetadata};
+    use crate::db::{self, DbKeyStore, DbRuntime, UpsertTrackedFile};
+    use crate::drive::{ChangesPage, DriveApi, DriveChange, DriveError, DriveObject, NewDriveFile};
+    use crate::sync::{hash_bytes, Clock, LocalVaultTrash, SyncError};
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use zeroize::Zeroizing;
+
+    struct StaticKeyStore;
+    impl DbKeyStore for StaticKeyStore {
+        fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, db::DbError> {
+            Ok(Zeroizing::new([0x44u8; 32]))
+        }
+    }
+
+    struct FixedClock(i64);
+    impl Clock for FixedClock {
+        fn now_unix(&self) -> i64 {
+            self.0
+        }
+        fn today_yyyy_mm_dd(&self) -> String {
+            "2026-12-12".to_string()
+        }
+    }
+
+    #[derive(Default)]
+    struct ScenarioDrive {
+        objects: Mutex<HashMap<String, (DriveObject, Vec<u8>)>>,
+        changes: Mutex<Vec<DriveChange>>,
+        trashed: Mutex<Vec<String>>,
+        next_id: Mutex<u64>,
+    }
+
+    impl ScenarioDrive {
+        fn push_encrypted_object(
+            &self,
+            key: &[u8; 32],
+            rel_path: &str,
+            plaintext: &[u8],
+            rev: &str,
+        ) -> DriveObject {
+            let mut id_guard = self.next_id.lock().expect("id");
+            *id_guard += 1;
+            let id = format!("drive-{}", *id_guard);
+            let obj_uuid = uuid::Uuid::new_v4();
+            let metadata = FileMetadata {
+                rel_path: rel_path.to_string(),
+                original_name: rel_path.rsplit('/').next().unwrap_or(rel_path).to_string(),
+                size: plaintext.len() as u64,
+                plaintext_mtime: 100,
+                plaintext_hash: hash_bytes(plaintext),
+            };
+            let encrypted = crypto::encrypt_file(key, &metadata, plaintext).expect("encrypt");
+            let obj = DriveObject {
+                id: id.clone(),
+                name: format!("{obj_uuid}.vault"),
+                mime_type: "application/octet-stream".to_string(),
+                md5_checksum: Some(format!("md5-{rev}")),
+                head_revision_id: Some(rev.to_string()),
+                size: Some(encrypted.bytes.len().to_string()),
+                parents: vec!["vault-folder".to_string()],
+                trashed: false,
+                app_properties: HashMap::new(),
+            };
+            self.objects
+                .lock()
+                .expect("objects")
+                .insert(id.clone(), (obj.clone(), encrypted.bytes));
+            self.changes.lock().expect("changes").push(DriveChange {
+                file_id: id,
+                removed: false,
+                file: Some(obj.clone()),
+            });
+            obj
+        }
+
+        fn mark_remote_deleted(&self, file_id: &str) {
+            self.changes.lock().expect("changes").push(DriveChange {
+                file_id: file_id.to_string(),
+                removed: true,
+                file: None,
+            });
+        }
+    }
+
+    #[async_trait]
+    impl DriveApi for ScenarioDrive {
+        async fn find_vault_folder(&self) -> Result<Option<DriveObject>, DriveError> {
+            Ok(Some(DriveObject {
+                id: "vault-folder".to_string(),
+                name: "VaultSync".to_string(),
+                mime_type: "application/vnd.google-apps.folder".to_string(),
+                md5_checksum: None,
+                head_revision_id: None,
+                size: None,
+                parents: vec![],
+                trashed: false,
+                app_properties: HashMap::new(),
+            }))
+        }
+
+        async fn create(&self, metadata: NewDriveFile) -> Result<DriveObject, DriveError> {
+            let mut id_guard = self.next_id.lock().expect("id");
+            *id_guard += 1;
+            let id = format!("drive-{}", *id_guard);
+            let obj = DriveObject {
+                id: id.clone(),
+                name: metadata.name,
+                mime_type: metadata.mime_type,
+                md5_checksum: Some(format!("md5-{id}")),
+                head_revision_id: Some(format!("rev-{id}")),
+                size: None,
+                parents: metadata.parents,
+                trashed: false,
+                app_properties: metadata.app_properties,
+            };
+            self.objects
+                .lock()
+                .expect("objects")
+                .insert(id, (obj.clone(), Vec::new()));
+            Ok(obj)
+        }
+
+        async fn upload_resumable(
+            &self,
+            metadata: NewDriveFile,
+            encrypted_content: Vec<u8>,
+        ) -> Result<DriveObject, DriveError> {
+            let mut obj = self.create(metadata).await?;
+            obj.size = Some(encrypted_content.len().to_string());
+            self.objects
+                .lock()
+                .expect("objects")
+                .insert(obj.id.clone(), (obj.clone(), encrypted_content));
+            Ok(obj)
+        }
+
+        async fn download(&self, file_id: &str) -> Result<Vec<u8>, DriveError> {
+            self.objects
+                .lock()
+                .expect("objects")
+                .get(file_id)
+                .map(|(_, b)| b.clone())
+                .ok_or(DriveError::InvalidResponse)
+        }
+
+        async fn list_children(&self, parent_id: &str) -> Result<Vec<DriveObject>, DriveError> {
+            Ok(self
+                .objects
+                .lock()
+                .expect("objects")
+                .values()
+                .map(|(obj, _)| obj)
+                .filter(|obj| obj.parents.iter().any(|p| p == parent_id) && !obj.trashed)
+                .cloned()
+                .collect())
+        }
+
+        async fn list_changes(&self, _page_token: &str) -> Result<ChangesPage, DriveError> {
+            let changes = std::mem::take(&mut *self.changes.lock().expect("changes"));
+            Ok(ChangesPage {
+                changes,
+                next_page_token: None,
+                new_start_page_token: Some("tok-next".to_string()),
+            })
+        }
+
+        async fn get_start_page_token(&self) -> Result<String, DriveError> {
+            Ok("tok-1".to_string())
+        }
+
+        async fn find_by_op_id(
+            &self,
+            _parent_id: &str,
+            op_id: &str,
+        ) -> Result<Option<DriveObject>, DriveError> {
+            Ok(self
+                .objects
+                .lock()
+                .expect("objects")
+                .values()
+                .map(|(obj, _)| obj)
+                .find(|obj| obj.app_properties.get("op_id").map(String::as_str) == Some(op_id))
+                .cloned())
+        }
+
+        async fn trash(&self, file_id: &str) -> Result<(), DriveError> {
+            self.trashed.lock().expect("trashed").push(file_id.to_string());
+            Ok(())
+        }
+    }
+
+    fn setup_env() -> (tempfile::TempDir, DbRuntime, [u8; 32], ScenarioDrive) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = DbRuntime::default();
+        db.open_if_needed(&dir.path().join("vault.db"), &StaticKeyStore)
+            .expect("open db");
+        let key = [0x77u8; 32];
+        let drive = ScenarioDrive::default();
+        (dir, db, key, drive)
+    }
+
+    #[tokio::test]
+    async fn scenario_matrix_handles_upload_download_conflict_and_deletes() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = LocalVaultTrash::new(dir.path().join("Trash"));
+        let clock = FixedClock(1_000);
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        // 1. Local new -> Upload
+        std::fs::write(root.join("alpha.txt"), b"local-v1").expect("write alpha");
+        let r1 = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("sync 1");
+        assert_eq!(r1.uploaded, 1);
+
+        // 2. Remote new -> Download
+        drive.push_encrypted_object(&key, "beta.txt", b"remote-v1", "rev-b1");
+        let r2 = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("sync 2");
+        assert_eq!(r2.downloaded, 1);
+        assert_eq!(std::fs::read(root.join("beta.txt")).expect("read beta"), b"remote-v1");
+
+        // 3. Conflict: both alpha.txt local & remote changed differently
+        let alpha_remote_id = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|f| f.rel_path == "alpha.txt")
+            .expect("alpha tracked")
+            .remote_id
+            .expect("remote_id");
+        std::fs::write(root.join("alpha.txt"), b"local-edit").expect("local conflict");
+        {
+            let metadata = FileMetadata {
+                rel_path: "alpha.txt".to_string(),
+                original_name: "alpha.txt".to_string(),
+                size: 11,
+                plaintext_mtime: 200,
+                plaintext_hash: hash_bytes(b"remote-edit"),
+            };
+            let enc = crypto::encrypt_file(&key, &metadata, b"remote-edit").expect("enc");
+            let mut objs = drive.objects.lock().expect("objs");
+            let mut obj = objs.get(&alpha_remote_id).expect("existing").0.clone();
+            obj.head_revision_id = Some("rev-a2".to_string());
+            obj.md5_checksum = Some("md5-a2".to_string());
+            objs.insert(alpha_remote_id.clone(), (obj.clone(), enc.bytes));
+            drive.changes.lock().expect("chg").push(DriveChange {
+                file_id: alpha_remote_id.clone(),
+                removed: false,
+                file: Some(obj),
+            });
+        }
+        let r3 = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("sync 3");
+        assert_eq!(r3.conflicts, vec!["alpha (conflict OFFICE-PC 2026-12-12).txt"]);
+        assert_eq!(std::fs::read(root.join("alpha.txt")).expect("remote wins name"), b"remote-edit");
+        assert_eq!(
+            std::fs::read(root.join("alpha (conflict OFFICE-PC 2026-12-12).txt")).expect("conflict copy"),
+            b"local-edit"
+        );
+
+        // 4. Remote deleted while local unchanged -> SendLocalToTrash
+        let beta_remote_id = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|f| f.rel_path == "beta.txt")
+            .expect("beta tracked")
+            .remote_id
+            .expect("beta remote id");
+        drive.mark_remote_deleted(&beta_remote_id);
+        let r4 = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions {
+                    allow_mass_delete: true,
+                },
+            },
+        )
+        .await
+        .expect("sync 4");
+        assert_eq!(r4.trashed_local, 1);
+        assert!(!root.join("beta.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn kill_mid_upload_recovery_reuses_op_id_without_duplicating() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = LocalVaultTrash::new(dir.path().join("Trash"));
+        let clock = FixedClock(2_000);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("doc.pdf"), b"important-contract").expect("write");
+
+        // Simulate crash mid-upload: DB has dirty file + in_progress op_id, and Drive already received the object.
+        let op_id = "op-crash-123";
+        let mut app_props = HashMap::new();
+        app_props.insert("op_id".to_string(), op_id.to_string());
+        let uploaded_before_crash = drive
+            .upload_resumable(
+                NewDriveFile {
+                    name: format!("{}.vault", uuid::Uuid::new_v4()),
+                    mime_type: "application/octet-stream".to_string(),
+                    parents: vec!["vault-folder".to_string()],
+                    app_properties: app_props,
+                },
+                b"cipher".to_vec(),
+            )
+            .await
+            .expect("pre-crash upload");
+
+        db.with_conn(|conn| {
+            let fid = db::upsert_tracked_file(
+                conn,
+                &UpsertTrackedFile {
+                    rel_path: "doc.pdf",
+                    remote_id: None,
+                    object_uuid: None,
+                    size: Some(18),
+                    mtime: Some(2000),
+                    base_hash: Some(&hash_bytes(b"important-contract")),
+                    remote_md5: None,
+                    remote_rev: None,
+                    version: 1,
+                    state: "dirty",
+                    deleted_at: None,
+                    updated_at: 2000,
+                },
+            )?;
+            let qid = db::enqueue_sync_op(conn, Some(fid), "upload", op_id, None)?;
+            db::set_queue_status(conn, qid, "in_progress", 0, None, None, None)
+        })
+        .expect("seed crash state");
+
+        let count_before = drive.objects.lock().expect("objs").len();
+        let report = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("recover sync");
+        let count_after = drive.objects.lock().expect("objs").len();
+
+        assert_eq!(report.recovered_queue_items, 1);
+        assert_eq!(count_before, count_after);
+        let tracked = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|f| f.rel_path == "doc.pdf")
+            .expect("doc tracked");
+        assert_eq!(tracked.remote_id.as_deref(), Some(uploaded_before_crash.id.as_str()));
+        assert_eq!(tracked.state, "synced");
+    }
+
+    #[tokio::test]
+    async fn mass_delete_guard_pauses_when_threshold_exceeded() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = LocalVaultTrash::new(dir.path().join("Trash"));
+        let clock = FixedClock(3_000);
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        for i in 0..4 {
+            std::fs::write(root.join(format!("f{i}.txt")), b"content").expect("write");
+        }
+        run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("initial upload");
+
+        // Delete 2 of 4 files (50% > 30%) -> mass-delete guard must block.
+        std::fs::remove_file(root.join("f0.txt")).expect("rm 0");
+        std::fs::remove_file(root.join("f1.txt")).expect("rm 1");
+        let res = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(SyncError::MassDeleteGuard { .. })));
+        assert!(drive.trashed.lock().expect("trashed").is_empty());
+
+        let _ctrl = SyncController::default();
+    }
+}

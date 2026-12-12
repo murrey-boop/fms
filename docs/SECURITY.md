@@ -27,6 +27,14 @@ This document tracks implementation decisions from the project brief security mo
 - OAuth requests only `drive.file`; tokens and SQLCipher keys are persisted through `keyring` and zeroized on drop.
 - Drive upload helper takes a UUID and produces `<uuid>.vault` with `op_id` metadata; `upload_resumable` transfers ciphertext in 1 MiB chunks (256 KiB multiple).
 - Vault folder discovery filters `'root' in parents` and searches only for the app's `VaultSync` folder.
+- Sync engine security controls:
+  - Unlocked master key lives only in Rust `VaultSession` (`Zeroizing<[u8; 32]>`) and is cleared on `lock`.
+  - Downloaded objects are decrypted and verified against header-bound BLAKE3 `plaintext_hash` before atomic write to the local sync folder.
+  - Conflicts preserve both versions (`name (conflict PCNAME YYYY-MM-DD).ext`); remote deletes move local files to `.vault-trash` via `TrashHandler`; mass-delete guard pauses runs deleting `>20` files or `>30%` of tracked files.
+  - Interrupted uploads use idempotency `op_id` (`appProperties`) checked via `find_by_op_id` before re-uploading.
+- Disaster recovery security controls:
+  - DB snapshots and manifest segments are encrypted with separate HKDF subkeys (`db-snapshot`, `manifest`) and bound to `FileMetadata` AAD + BLAKE3 plaintext hashes.
+  - `restore_vault_from_drive` requires `vault.keys.json` + valid passphrase or recovery key, verifies snapshot/object integrity before writing locally, and writes files atomically.
 
 ## Security decisions to enforce in implementation
 
@@ -39,5 +47,5 @@ This document tracks implementation decisions from the project brief security mo
 ## Open items
 
 - Complete interactive testing with a real Google OAuth Desktop client and account.
-- Implement Phase 4–7 security features: audit hash-chain & tamper tests, retention/legal hold, restore/disaster-recovery validation, and `cargo audit` CI check.
+- Implement Phase 6–7 security features: audit hash-chain & tamper tests, retention/legal hold, and `cargo audit` CI check.
 - Add TanStack Query when installing frontend packages online if desired for query caching/invalidation.

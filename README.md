@@ -4,10 +4,10 @@ Vault Sync is an offline-first encrypted Windows file manager built with **Tauri
 
 ## Status
 
-Phases 1–3 are implemented; Phases 4–7 (`sync` engine runner, `vault` manifest/restore, `audit`, `retention`, `publish`) are planned:
+Phases 1–5 are implemented; Phases 6–7 (`audit`, `retention`, `publish`) are planned:
 
 - Tauri 2 + React/TS + Tailwind v4 semantic theme tokens
-- Managed Rust backend state (`PendingVault`, `AuthRuntime`, `DbRuntime`)
+- Managed Rust backend state (`PendingVault`, `VaultSession`, `AuthRuntime`, `DbRuntime`, `SyncController`)
 - SQLCipher-encrypted local SQLite database (`PRAGMA key` via OS keyring + `PRAGMA integrity_check` + schema migrations)
 - Windows-safe path sanitization (preserving extensions on reserved names like `CON.txt` -> `CON_safe.txt`)
 - Local BLAKE3 hashing and `notify` watcher entrypoint
@@ -15,7 +15,9 @@ Phases 1–3 are implemented; Phases 4–7 (`sync` engine runner, `vault` manife
 - Streaming and in-memory XChaCha20-Poly1305 chunked file encryption/decryption with header-bound metadata AAD
 - Vault creation and one-time recovery-key confirmation UI (`get_vault_status`, `create_vault`, `confirm_recovery_key`)
 - OAuth 2.0 PKCE loopback sign-in (`drive.file` scope), serialized token refresh, OS credential storage (`keyring`), and auth state machine
-- Google Drive v3 client for root `VaultSync` discovery/creation, 1 MiB chunked resumable ciphertext uploads, downloads, change pages, and trash
+- Google Drive v3 client for root `VaultSync` discovery/creation, 1 MiB chunked resumable ciphertext uploads, downloads, change pages, `op_id` lookup, and trash
+- Sync engine with 9-row conflict decision matrix, mass-delete guard, exponential backoff/dead-letter retry policy, `in_progress` crash recovery, `unlock`/`lock`/`sync_now` controls, system tray, and 10 s clean shutdown drain
+- Disaster recovery with `VaultSync` Drive layout, encrypted `VACUUM INTO` DB snapshots (local + optional second location + Drive), encrypted manifest segments, `data/*.vault` header rebuild fallback, `verify_vault`, and `restore_vault` wizard
 
 Real-account acceptance testing requires a Google OAuth Desktop client ID (`VAULT_SYNC_GOOGLE_CLIENT_ID`).
 

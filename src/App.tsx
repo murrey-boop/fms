@@ -1,5 +1,6 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 type SyncStatus = {
   state: string;
@@ -13,8 +14,45 @@ type FileRow = {
   version: number;
 };
 
+type DeadLetterRow = {
+  id: number;
+  op: string;
+  op_id: string;
+  attempts: number;
+  last_error: string | null;
+};
+
+type SyncSummaryEvent = {
+  uploaded: number;
+  downloaded: number;
+  conflicts: string[];
+  soft_deleted_remote: number;
+  trashed_local: number;
+  dropped: number;
+  recovered_queue_items: number;
+};
+
 type CreateVaultResponse = {
   recovery_key_display: string;
+};
+
+type BackupReport = {
+  snapshot_name: string;
+  local_path: string;
+  secondary_path: string | null;
+  manifest_entries: number;
+};
+
+type VerificationReport = {
+  db_integrity_ok: boolean;
+  checked_objects: number;
+  failed_objects: string[];
+};
+
+type RestoreReport = {
+  strategy: string;
+  restored_index_entries: number;
+  downloaded_files: number;
 };
 
 type AuthState = "signed_out" | "authorized" | "refreshing" | "auth_required";
@@ -29,15 +67,33 @@ const inputClass =
 function App() {
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [files, setFiles] = useState<FileRow[]>([]);
+  const [deadLetters, setDeadLetters] = useState<DeadLetterRow[]>([]);
   const [backendError, setBackendError] = useState<string | null>(null);
 
   const [vaultExists, setVaultExists] = useState<boolean | null>(null);
+  const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(false);
   const [passphrase, setPassphrase] = useState("");
+  const [unlockPassphrase, setUnlockPassphrase] = useState("");
   const [recoveryKeyShown, setRecoveryKeyShown] = useState<string | null>(null);
   const [recoveryKeyConfirm, setRecoveryKeyConfirm] = useState("");
   const [vaultBusy, setVaultBusy] = useState(false);
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
+
+  const [localDir, setLocalDir] = useState("MyFiles");
+  const [secondaryBackupDir, setSecondaryBackupDir] = useState("");
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [massDeletePrompt, setMassDeletePrompt] = useState<string | null>(null);
+
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreCredKind, setRestoreCredKind] = useState<"passphrase" | "recovery_key">(
+    "passphrase"
+  );
+  const [restoreCredential, setRestoreCredential] = useState("");
+  const [restoreMode, setRestoreMode] = useState<"download_all" | "on_demand">("download_all");
+  const [restoreBusy, setRestoreBusy] = useState(false);
 
   const [authState, setAuthState] = useState<AuthState>("signed_out");
   const [authBusy, setAuthBusy] = useState(false);
@@ -53,9 +109,15 @@ function App() {
       invoke<FileRow[]>("list_files")
         .then(setFiles)
         .catch((error: unknown) => errors.push(`Files: ${String(error)}`)),
+      invoke<DeadLetterRow[]>("list_dead_letter_errors")
+        .then(setDeadLetters)
+        .catch((error: unknown) => errors.push(`Dead letters: ${String(error)}`)),
       invoke<boolean>("get_vault_status")
         .then(setVaultExists)
         .catch((error: unknown) => errors.push(`Vault status: ${String(error)}`)),
+      invoke<boolean>("get_vault_lock_state")
+        .then(setVaultUnlocked)
+        .catch((error: unknown) => errors.push(`Lock state: ${String(error)}`)),
       invoke<AuthState>("get_auth_state")
         .then(setAuthState)
         .catch((error: unknown) => setAuthError(String(error))),
@@ -65,6 +127,34 @@ function App() {
 
   useEffect(() => {
     void loadInitialState();
+  }, [loadInitialState]);
+
+  useEffect(() => {
+    const unlisteners = [
+      listen<string>("sync-progress", (e) => setSyncMessage(`Sync: ${e.payload}`)),
+      listen<SyncSummaryEvent>("sync-finished", (e) => {
+        const s = e.payload;
+        setSyncMessage(
+          `Synced: ${s.uploaded} uploaded, ${s.downloaded} downloaded, ${s.conflicts.length} conflicts.`
+        );
+        setMassDeletePrompt(null);
+        void loadInitialState();
+      }),
+      listen<string>("conflict-detected", (e) =>
+        setSyncMessage(`Conflict copy created: ${e.payload}`)
+      ),
+      listen<string>("mass-delete-guard", (e) => setMassDeletePrompt(e.payload)),
+      listen<string>("auth-required", (e) => {
+        setAuthState("auth_required");
+        setAuthError(e.payload);
+      }),
+      listen<string>("error", (e) => setBackendError(e.payload)),
+    ];
+    return () => {
+      for (const promise of unlisteners) {
+        void promise.then((unlisten) => unlisten());
+      }
+    };
   }, [loadInitialState]);
 
   async function handleCreateVault(event: FormEvent) {
@@ -102,6 +192,114 @@ function App() {
       setVaultError(String(error));
     } finally {
       setVaultBusy(false);
+    }
+  }
+
+  async function handleUnlockVault(event: FormEvent) {
+    event.preventDefault();
+    setVaultBusy(true);
+    setVaultError(null);
+    setVaultMessage(null);
+    try {
+      await invoke("unlock", { passphrase: unlockPassphrase });
+      setVaultUnlocked(true);
+      setUnlockPassphrase("");
+      setVaultMessage("Vault unlocked.");
+    } catch (error) {
+      setVaultError(String(error));
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handleLockVault() {
+    setVaultBusy(true);
+    setVaultError(null);
+    try {
+      await invoke("lock");
+      setVaultUnlocked(false);
+      setVaultMessage("Vault locked.");
+    } catch (error) {
+      setVaultError(String(error));
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handleSyncNow(allowMassDelete = false) {
+    setSyncBusy(true);
+    setBackendError(null);
+    setSyncMessage("Starting sync…");
+    try {
+      await invoke<SyncSummaryEvent>("sync_now", {
+        localDir,
+        allowMassDelete,
+      });
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handleCreateBackup() {
+    setSyncBusy(true);
+    setBackendError(null);
+    setBackupMessage(null);
+    try {
+      const report = await invoke<BackupReport>("create_backup_now", {
+        secondaryDir: secondaryBackupDir.trim() || null,
+      });
+      setBackupMessage(
+        `Backup ${report.snapshot_name} created (${report.manifest_entries} manifest entries).`
+      );
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handleVerifyVault() {
+    setSyncBusy(true);
+    setBackendError(null);
+    setBackupMessage(null);
+    try {
+      const report = await invoke<VerificationReport>("verify_vault");
+      setBackupMessage(
+        `Verify: DB ${report.db_integrity_ok ? "OK" : "FAILED"}, checked ${report.checked_objects} objects (${report.failed_objects.length} failed).`
+      );
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handleRestoreVault(event: FormEvent) {
+    event.preventDefault();
+    setRestoreBusy(true);
+    setBackendError(null);
+    setBackupMessage(null);
+    try {
+      const report = await invoke<RestoreReport>("restore_vault", {
+        localDir,
+        credentialKind: restoreCredKind,
+        credential: restoreCredential,
+        mode: restoreMode,
+      });
+      setVaultExists(true);
+      setVaultUnlocked(true);
+      setRestoreCredential("");
+      setRestoreOpen(false);
+      setBackupMessage(
+        `Restored via ${report.strategy}: ${report.restored_index_entries} entries, ${report.downloaded_files} files downloaded.`
+      );
+      await loadInitialState();
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setRestoreBusy(false);
     }
   }
 
@@ -170,7 +368,7 @@ function App() {
         </section>
       )}
 
-      <section className="space-y-2 rounded-lg border border-border bg-card p-4">
+      <section className="space-y-3 rounded-lg border border-border bg-card p-4">
         <h2 className="text-lg font-medium text-card-foreground">Sync status</h2>
         <p className="text-sm text-foreground">
           State: <strong>{status?.state ?? "unavailable"}</strong>
@@ -178,6 +376,146 @@ function App() {
         <p className="text-sm text-muted-foreground">
           N changes not yet backed up: {status?.pending_changes ?? 0}
         </p>
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="min-w-56 flex-1 space-y-1">
+            <label className="block text-sm font-medium" htmlFor="local-sync-dir">
+              Local sync folder
+            </label>
+            <input
+              className={inputClass}
+              id="local-sync-dir"
+              onChange={(e) => setLocalDir(e.target.value)}
+              type="text"
+              value={localDir}
+            />
+          </div>
+          <button
+            className={buttonPrimary}
+            disabled={syncBusy || !vaultUnlocked || authState !== "authorized"}
+            onClick={() => void handleSyncNow(false)}
+            type="button"
+          >
+            {syncBusy ? "Syncing…" : "Sync now"}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            className={buttonBase}
+            disabled={syncBusy || !vaultUnlocked || authState !== "authorized"}
+            onClick={handleCreateBackup}
+            type="button"
+          >
+            Create backup now
+          </button>
+          <button
+            className={buttonBase}
+            disabled={syncBusy || !vaultUnlocked || authState !== "authorized"}
+            onClick={handleVerifyVault}
+            type="button"
+          >
+            Verify vault
+          </button>
+          <button
+            className={buttonBase}
+            disabled={authState !== "authorized"}
+            onClick={() => setRestoreOpen((v) => !v)}
+            type="button"
+          >
+            {restoreOpen ? "Hide restore wizard" : "Restore from Drive"}
+          </button>
+        </div>
+        <div className="space-y-1">
+          <label className="block text-sm font-medium" htmlFor="secondary-backup-dir">
+            Optional second backup location (e.g., USB drive)
+          </label>
+          <input
+            className={inputClass}
+            id="secondary-backup-dir"
+            onChange={(e) => setSecondaryBackupDir(e.target.value)}
+            placeholder="/mnt/usb/VaultSyncBackups"
+            type="text"
+            value={secondaryBackupDir}
+          />
+        </div>
+        {backupMessage && (
+          <p className="text-sm text-foreground" role="status">
+            {backupMessage}
+          </p>
+        )}
+        {restoreOpen && (
+          <form
+            className="space-y-3 rounded-lg border border-border bg-muted p-3"
+            onSubmit={handleRestoreVault}
+          >
+            <h3 className="text-sm font-medium text-foreground">
+              Restore vault from Google Drive
+            </h3>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="space-y-1 text-sm">
+                <span className="block font-medium">Credential</span>
+                <select
+                  className={inputClass}
+                  onChange={(e) =>
+                    setRestoreCredKind(e.target.value as "passphrase" | "recovery_key")
+                  }
+                  value={restoreCredKind}
+                >
+                  <option value="passphrase">Passphrase</option>
+                  <option value="recovery_key">Recovery key</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-sm">
+                <span className="block font-medium">Restore mode</span>
+                <select
+                  className={inputClass}
+                  onChange={(e) =>
+                    setRestoreMode(e.target.value as "download_all" | "on_demand")
+                  }
+                  value={restoreMode}
+                >
+                  <option value="download_all">Download everything</option>
+                  <option value="on_demand">On-demand</option>
+                </select>
+              </label>
+            </div>
+            <label className="block space-y-1 text-sm">
+              <span className="block font-medium">
+                {restoreCredKind === "passphrase" ? "Vault passphrase" : "Recovery key"}
+              </span>
+              <input
+                className={inputClass}
+                onChange={(e) => setRestoreCredential(e.target.value)}
+                required
+                type={restoreCredKind === "passphrase" ? "password" : "text"}
+                value={restoreCredential}
+              />
+            </label>
+            <button className={buttonPrimary} disabled={restoreBusy} type="submit">
+              {restoreBusy ? "Restoring…" : "Restore vault"}
+            </button>
+          </form>
+        )}
+        {syncMessage && (
+          <p className="text-sm text-foreground" role="status">
+            {syncMessage}
+          </p>
+        )}
+        {massDeletePrompt && (
+          <div
+            className="space-y-2 rounded-lg border border-destructive/40 bg-muted p-3 text-sm"
+            role="alert"
+          >
+            <p className="text-destructive">{massDeletePrompt}</p>
+            <button
+              className={buttonBase}
+              disabled={syncBusy}
+              onClick={() => void handleSyncNow(true)}
+              type="button"
+            >
+              Confirm mass delete and resume sync
+            </button>
+          </div>
+        )}
       </section>
 
       <section
@@ -190,9 +528,40 @@ function App() {
         {vaultExists === null ? (
           <p className="text-sm text-muted-foreground">Checking vault status…</p>
         ) : vaultExists ? (
-          <p className="text-sm text-foreground">
-            Status: <strong>Configured locally</strong>
-          </p>
+          <div className="space-y-3">
+            <p className="text-sm text-foreground">
+              Status: <strong>{vaultUnlocked ? "Unlocked" : "Locked"}</strong>
+            </p>
+            {vaultUnlocked ? (
+              <button
+                className={buttonBase}
+                disabled={vaultBusy}
+                onClick={handleLockVault}
+                type="button"
+              >
+                Lock vault
+              </button>
+            ) : (
+              <form className="flex flex-wrap items-end gap-2" onSubmit={handleUnlockVault}>
+                <div className="min-w-56 flex-1 space-y-1">
+                  <label className="block text-sm font-medium" htmlFor="unlock-passphrase">
+                    Unlock passphrase
+                  </label>
+                  <input
+                    className={inputClass}
+                    id="unlock-passphrase"
+                    onChange={(e) => setUnlockPassphrase(e.target.value)}
+                    required
+                    type="password"
+                    value={unlockPassphrase}
+                  />
+                </div>
+                <button className={buttonPrimary} disabled={vaultBusy} type="submit">
+                  {vaultBusy ? "Unlocking…" : "Unlock vault"}
+                </button>
+              </form>
+            )}
+          </div>
         ) : recoveryKeyShown ? (
           <form className="space-y-3" onSubmit={handleConfirmRecoveryKey}>
             <p className="text-sm text-muted-foreground">
@@ -341,6 +710,20 @@ function App() {
           </tbody>
         </table>
       </section>
+
+      {deadLetters.length > 0 && (
+        <section className="space-y-2 rounded-lg border border-destructive/40 bg-card p-4">
+          <h2 className="text-lg font-medium text-destructive">Sync errors (dead-letter)</h2>
+          <ul className="space-y-1 text-sm text-foreground">
+            {deadLetters.map((item) => (
+              <li key={item.id}>
+                <code>{item.op}</code> ({item.attempts} attempts):{" "}
+                {item.last_error ?? "Unknown error"}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </main>
   );
 }

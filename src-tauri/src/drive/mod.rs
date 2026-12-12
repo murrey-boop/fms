@@ -101,6 +101,24 @@ impl NewDriveFile {
             app_properties,
         }
     }
+
+    pub fn folder(name: impl Into<String>, parent_id: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            mime_type: FOLDER_MIME_TYPE.to_string(),
+            parents: vec![parent_id.into()],
+            app_properties: HashMap::new(),
+        }
+    }
+
+    pub fn named_blob(name: impl Into<String>, parent_id: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            mime_type: "application/octet-stream".to_string(),
+            parents: vec![parent_id.into()],
+            app_properties: HashMap::new(),
+        }
+    }
 }
 
 #[async_trait]
@@ -113,7 +131,14 @@ pub trait DriveApi: Send + Sync {
         encrypted_content: Vec<u8>,
     ) -> Result<DriveObject, DriveError>;
     async fn download(&self, file_id: &str) -> Result<Vec<u8>, DriveError>;
+    async fn list_children(&self, parent_id: &str) -> Result<Vec<DriveObject>, DriveError>;
+    async fn get_start_page_token(&self) -> Result<String, DriveError>;
     async fn list_changes(&self, page_token: &str) -> Result<ChangesPage, DriveError>;
+    async fn find_by_op_id(
+        &self,
+        parent_id: &str,
+        op_id: &str,
+    ) -> Result<Option<DriveObject>, DriveError>;
     async fn trash(&self, file_id: &str) -> Result<(), DriveError>;
 }
 
@@ -127,6 +152,21 @@ pub async fn create_vault_folder<D: DriveApi>(drive: &D) -> Result<DriveObject, 
         return Ok(folder);
     }
     drive.create(NewDriveFile::vault_folder()).await
+}
+
+pub async fn ensure_subfolder<D: DriveApi>(
+    drive: &D,
+    parent_id: &str,
+    name: &str,
+) -> Result<DriveObject, DriveError> {
+    let children = drive.list_children(parent_id).await?;
+    if let Some(existing) = children
+        .into_iter()
+        .find(|obj| obj.name == name && obj.mime_type == FOLDER_MIME_TYPE && !obj.trashed)
+    {
+        return Ok(existing);
+    }
+    drive.create(NewDriveFile::folder(name, parent_id)).await
 }
 
 pub async fn upload_encrypted_object<D: DriveApi>(
@@ -346,6 +386,26 @@ impl DriveApi for GoogleDriveClient {
         Ok(response.bytes().await?.to_vec())
     }
 
+    async fn list_children(&self, parent_id: &str) -> Result<Vec<DriveObject>, DriveError> {
+        let mut url = Self::api_url(&["files"])?;
+        let escaped = parent_id.replace('\'', "\\'");
+        let query = format!("'{escaped}' in parents and trashed = false");
+        url.query_pairs_mut()
+            .append_pair("q", &query)
+            .append_pair("spaces", "drive")
+            .append_pair("pageSize", "1000")
+            .append_pair("fields", &format!("files({DRIVE_FIELDS})"));
+        let response = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await?
+            .error_for_status()?;
+        let parsed: FileListResponse = response.json().await?;
+        Ok(parsed.files)
+    }
+
     async fn list_changes(&self, page_token: &str) -> Result<ChangesPage, DriveError> {
         let mut url = Self::api_url(&["changes"])?;
         url.query_pairs_mut()
@@ -361,6 +421,46 @@ impl DriveApi for GoogleDriveClient {
             .await?
             .error_for_status()?;
         response.json().await.map_err(Into::into)
+    }
+
+    async fn get_start_page_token(&self) -> Result<String, DriveError> {
+        let url = Self::api_url(&["changes", "startPageToken"])?;
+        let response = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await?
+            .error_for_status()?;
+        let parsed: StartPageTokenResponse = response.json().await?;
+        Ok(parsed.start_page_token)
+    }
+
+    async fn find_by_op_id(
+        &self,
+        parent_id: &str,
+        op_id: &str,
+    ) -> Result<Option<DriveObject>, DriveError> {
+        let mut url = Self::api_url(&["files"])?;
+        let escaped_parent = parent_id.replace('\'', "\\'");
+        let escaped_op = op_id.replace('\'', "\\'");
+        let query = format!(
+            "'{escaped_parent}' in parents and trashed = false and appProperties has {{ key='op_id' and value='{escaped_op}' }}"
+        );
+        url.query_pairs_mut()
+            .append_pair("q", &query)
+            .append_pair("spaces", "drive")
+            .append_pair("pageSize", "1")
+            .append_pair("fields", &format!("files({DRIVE_FIELDS})"));
+        let response = self
+            .http
+            .get(url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await?
+            .error_for_status()?;
+        let result = response.json::<FileListResponse>().await?;
+        Ok(result.files.into_iter().next())
     }
 
     async fn trash(&self, file_id: &str) -> Result<(), DriveError> {
@@ -386,6 +486,12 @@ impl DriveApi for GoogleDriveClient {
 struct FileListResponse {
     #[serde(default)]
     files: Vec<DriveObject>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartPageTokenResponse {
+    start_page_token: String,
 }
 
 #[cfg(test)]
@@ -457,6 +563,18 @@ mod tests {
                 .ok_or(DriveError::InvalidResponse)
         }
 
+        async fn list_children(&self, parent_id: &str) -> Result<Vec<DriveObject>, DriveError> {
+            Ok(self
+                .objects
+                .lock()
+                .map_err(|_| DriveError::InvalidResponse)?
+                .values()
+                .map(|(obj, _)| obj)
+                .filter(|obj| obj.parents.iter().any(|p| p == parent_id) && !obj.trashed)
+                .cloned()
+                .collect())
+        }
+
         async fn list_changes(&self, _page_token: &str) -> Result<ChangesPage, DriveError> {
             Ok(ChangesPage {
                 changes: self
@@ -467,6 +585,25 @@ mod tests {
                 next_page_token: Some("next-token".to_string()),
                 new_start_page_token: None,
             })
+        }
+
+        async fn get_start_page_token(&self) -> Result<String, DriveError> {
+            Ok("start-token".to_string())
+        }
+
+        async fn find_by_op_id(
+            &self,
+            _parent_id: &str,
+            op_id: &str,
+        ) -> Result<Option<DriveObject>, DriveError> {
+            Ok(self
+                .objects
+                .lock()
+                .map_err(|_| DriveError::InvalidResponse)?
+                .values()
+                .map(|(obj, _)| obj)
+                .find(|obj| obj.app_properties.get("op_id").map(String::as_str) == Some(op_id))
+                .cloned())
         }
 
         async fn trash(&self, file_id: &str) -> Result<(), DriveError> {
