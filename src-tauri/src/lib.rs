@@ -15,6 +15,8 @@ pub fn run() -> Result<(), tauri::Error> {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(commands::PendingVault::default())
+        .manage(auth::AuthRuntime::default())
+        .manage(db::DbRuntime::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_sync_status,
             commands::list_files,

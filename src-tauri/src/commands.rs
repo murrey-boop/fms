@@ -1,4 +1,4 @@
-use crate::{auth, crypto, drive, vault};
+use crate::{auth, crypto, db, drive, vault};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -7,6 +7,7 @@ use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
 const VAULT_KEYS_FILE: &str = "vault.keys.json";
+const VAULT_DB_FILE: &str = "vault.db";
 
 #[derive(Default)]
 pub struct PendingVault(Mutex<Option<crypto::VaultKeys>>);
@@ -34,17 +35,36 @@ pub struct CreateVaultResponse {
 }
 
 #[tauri::command]
-pub fn get_sync_status() -> SyncStatus {
-    SyncStatus {
-        state: "idle".to_string(),
-        pending_changes: 0,
-        last_sync_at: None,
-    }
+pub fn get_sync_status(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<SyncStatus, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let status = db_runtime
+        .sync_status()
+        .map_err(|error| error.to_string())?;
+    Ok(SyncStatus {
+        state: status.state,
+        pending_changes: status.pending_changes,
+        last_sync_at: status.last_sync_at,
+    })
 }
 
 #[tauri::command]
-pub fn list_files() -> Vec<FileRow> {
-    Vec::new()
+pub fn list_files(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<Vec<FileRow>, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let files = db_runtime.list_files().map_err(|error| error.to_string())?;
+    Ok(files
+        .into_iter()
+        .map(|file| FileRow {
+            rel_path: file.rel_path,
+            state: file.state,
+            version: file.version,
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -174,6 +194,17 @@ fn vault_keys_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
+fn ensure_db_open(app: &AppHandle, db_runtime: &db::DbRuntime) -> Result<(), String> {
+    let db_path = app
+        .path()
+        .app_local_data_dir()
+        .map(|path| path.join(VAULT_DB_FILE))
+        .map_err(|error| error.to_string())?;
+    db_runtime
+        .open_if_needed(&db_path, &db::CredentialManagerDbKeyStore)
+        .map_err(|error| error.to_string())
+}
+
 fn begin_vault_creation(
     pending: &PendingVault,
     key_path: &Path,
@@ -204,11 +235,8 @@ fn finish_vault_creation(
     let keys = pending
         .as_ref()
         .ok_or_else(|| "No vault creation is awaiting recovery-key confirmation.".to_string())?;
-    let master_key = Zeroizing::new(
-        crypto::unwrap_master_key_with_recovery_key(keys, recovery_key)
-            .map_err(|_| "Recovery key does not match this vault.".to_string())?,
-    );
-    drop(master_key);
+    let _master_key = crypto::unwrap_master_key_with_recovery_key(keys, recovery_key)
+        .map_err(|_| "Recovery key does not match this vault.".to_string())?;
 
     vault::write_vault_keys(key_path, keys).map_err(|error| error.to_string())?;
     pending.take();

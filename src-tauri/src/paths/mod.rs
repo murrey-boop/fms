@@ -56,11 +56,21 @@ fn sanitize_segment(segment: &str) -> Result<String, PathError> {
 }
 
 fn reserve_name_guard(segment: &str) -> String {
-    let stem = segment.split('.').next().unwrap_or_default().to_uppercase();
-    if RESERVED_NAMES.contains(&stem.as_str()) {
-        format!("{}_safe", segment)
-    } else {
-        segment.to_string()
+    match segment.split_once('.') {
+        Some((stem, rest)) => {
+            if RESERVED_NAMES.contains(&stem.to_uppercase().as_str()) {
+                format!("{stem}_safe.{rest}")
+            } else {
+                segment.to_string()
+            }
+        }
+        None => {
+            if RESERVED_NAMES.contains(&segment.to_uppercase().as_str()) {
+                format!("{segment}_safe")
+            } else {
+                segment.to_string()
+            }
+        }
     }
 }
 
@@ -87,8 +97,18 @@ mod tests {
     }
 
     #[test]
-    fn guards_reserved_name() {
-        let out = sanitize_relative_path("matters/CON.txt");
-        assert_eq!(out.as_deref(), Ok("matters/CON.txt_safe"));
+    fn guards_reserved_name_preserving_extension() {
+        assert_eq!(
+            sanitize_relative_path("matters/CON.txt").as_deref(),
+            Ok("matters/CON_safe.txt")
+        );
+        assert_eq!(
+            sanitize_relative_path("matters/NUL").as_deref(),
+            Ok("matters/NUL_safe")
+        );
+        assert_eq!(
+            sanitize_relative_path("matters/lpt1.tar.gz").as_deref(),
+            Ok("matters/lpt1_safe.tar.gz")
+        );
     }
 }

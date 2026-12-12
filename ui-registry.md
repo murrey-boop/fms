@@ -1,9 +1,8 @@
 # UI Registry
 
-## Baseline — Established 2026-12-10
+## Baseline — Updated 2026-12-12
 
-This baseline was established from the existing `src/App.tsx` and `src/App.css`
-after confirming the UI consistency audit.
+All UI sections in `src/App.tsx` now consume semantic CSS custom properties defined in `src/index.css` via Tailwind v4 `@theme inline`.
 
 | Property | Correct pattern |
 | --- | --- |
@@ -13,34 +12,19 @@ after confirming the UI consistency audit.
 | Card radius | `rounded-lg` |
 | Primary text | `text-foreground` |
 | Secondary text | `text-muted-foreground` |
+| Destructive text | `text-destructive` |
+| Primary action | `bg-primary text-primary-foreground border-primary` |
 | Card padding | `p-4` |
 | Section spacing | `gap-4` |
-| Focus state | `focus-visible:ring-2 focus-visible:ring-ring` |
+| Focus state | `focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring` |
 | Shadow | None by default |
 
-**Pattern notes:** Use shadcn semantic color tokens rather than raw color values.
-Preserve the existing neutral light/dark surface intent through theme variables.
-Interactive controls must have visible keyboard focus. Add elevation only when a
-specific component needs it.
+**Pattern notes:** Semantic variables in `src/index.css` handle light and `prefers-color-scheme: dark` modes uniformly without raw hex classes in components. Interactive buttons and form inputs include `focus-visible:ring-2 focus-visible:ring-ring`.
 
-### Google Drive authorization controls
+### Sections covered in `src/App.tsx`
 
-File: `src/App.tsx`, `src/App.css`
-Last updated: 2026-12-10
-
-| Property         | Class / value                                  |
-| ---------------- | ---------------------------------------------- |
-| Background       | `.status-card` surface; `.auth-button` white/dark surface |
-| Border           | `1px solid #d1d5db`; dark mode `#4b5563`       |
-| Border radius    | `0.5rem`                                       |
-| Text — primary   | `#111827`; dark mode `#e5e7eb`                 |
-| Text — secondary | `#6b7280`; dark mode `#9ca3af`                 |
-| Spacing          | `0.5rem` action gap; `0.5rem 0.75rem` button padding |
-| Hover state      | Native button behavior                         |
-| Shadow           | None                                           |
-| Accent usage     | Primary action uses `#1d4ed8`                  |
-
-**Pattern notes:** Authorization actions reuse the existing status card and
-provide an explicit keyboard focus outline. This reflects the current CSS
-surface styles; when the shared semantic color tokens are applied across the
-app, migrate these raw colors with the rest of the interface.
+- **Sync status card:** displays `get_sync_status` state and pending count (`N changes not yet backed up`).
+- **Encryption vault card:** checks `get_vault_status`, runs `create_vault` with passphrase input, displays the one-time Base32 recovery key, and confirms via `confirm_recovery_key`.
+- **Google Drive card:** displays `get_auth_state` and actions for `sign_in`, `sign_out`, and `create_drive_vault_folder`.
+- **Files table card:** renders `list_files` rows with an empty-state placeholder.
+- **Error banner:** surfaces rejected Tauri `invoke` calls (`role="alert"`).

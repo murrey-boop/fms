@@ -14,6 +14,7 @@ const DRIVE_UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3/";
 const DRIVE_FIELDS: &str =
     "id,name,mimeType,md5Checksum,headRevisionId,size,parents,trashed,appProperties";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
+const UPLOAD_CHUNK_BYTES: usize = 1024 * 1024; // Multiple of 256 KiB required by Drive resumable API.
 
 #[derive(Debug, Error)]
 pub enum DriveError {
@@ -192,6 +193,95 @@ impl GoogleDriveClient {
             .await
             .map_err(Into::into)
     }
+
+    pub async fn initiate_resumable_upload(
+        &self,
+        metadata: &NewDriveFile,
+        total_len: usize,
+    ) -> Result<Url, DriveError> {
+        let mut url = Self::upload_url(&["files"])?;
+        url.query_pairs_mut()
+            .append_pair("uploadType", "resumable")
+            .append_pair("fields", DRIVE_FIELDS);
+        let mut headers = self.auth_headers()?;
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=UTF-8"),
+        );
+        headers.insert(
+            "x-upload-content-type",
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let content_length = HeaderValue::from_str(&total_len.to_string())
+            .map_err(|_| DriveError::InvalidResponse)?;
+        headers.insert("x-upload-content-length", content_length);
+
+        let response = self
+            .http
+            .post(url)
+            .headers(headers)
+            .json(metadata)
+            .send()
+            .await?
+            .error_for_status()?;
+        let upload_location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(DriveError::MissingUploadLocation)?;
+        let upload_url = Url::parse(upload_location).map_err(|_| DriveError::InvalidResponse)?;
+        if upload_url.scheme() != "https" || upload_url.host_str() != Some("www.googleapis.com") {
+            return Err(DriveError::InvalidResponse);
+        }
+        Ok(upload_url)
+    }
+
+    pub async fn upload_resumable_chunks(
+        &self,
+        upload_url: Url,
+        encrypted_content: &[u8],
+    ) -> Result<DriveObject, DriveError> {
+        let total_len = encrypted_content.len();
+        if total_len == 0 {
+            let mut headers = self.auth_headers()?;
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes */0"));
+            let response = self.http.put(upload_url).headers(headers).send().await?;
+            return Self::parse_object(response).await;
+        }
+
+        let mut offset = 0usize;
+        while offset < total_len {
+            let end = (offset + UPLOAD_CHUNK_BYTES).min(total_len);
+            let chunk = &encrypted_content[offset..end];
+            let range = format!("bytes {}-{}/{}", offset, end - 1, total_len);
+            let mut headers = self.auth_headers()?;
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            headers.insert(
+                CONTENT_RANGE,
+                HeaderValue::from_str(&range).map_err(|_| DriveError::InvalidResponse)?,
+            );
+            let response = self
+                .http
+                .put(upload_url.clone())
+                .headers(headers)
+                .body(chunk.to_vec())
+                .send()
+                .await?;
+            if response.status().as_u16() == 308 {
+                offset = end;
+                continue;
+            }
+            return Self::parse_object(response).await;
+        }
+        Err(DriveError::InvalidResponse)
+    }
 }
 
 #[async_trait]
@@ -201,10 +291,11 @@ impl DriveApi for GoogleDriveClient {
         url.query_pairs_mut()
             .append_pair(
                 "q",
-                "name = 'VaultSync' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                "'root' in parents and name = 'VaultSync' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
             )
             .append_pair("spaces", "drive")
-            .append_pair("pageSize", "1")
+            .append_pair("orderBy", "createdTime asc")
+            .append_pair("pageSize", "10")
             .append_pair("fields", &format!("files({DRIVE_FIELDS})"));
         let response = self
             .http
@@ -235,64 +326,11 @@ impl DriveApi for GoogleDriveClient {
         metadata: NewDriveFile,
         encrypted_content: Vec<u8>,
     ) -> Result<DriveObject, DriveError> {
-        let mut url = Self::upload_url(&["files"])?;
-        url.query_pairs_mut()
-            .append_pair("uploadType", "resumable")
-            .append_pair("fields", DRIVE_FIELDS);
-        let mut headers = self.auth_headers()?;
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/json; charset=UTF-8"),
-        );
-        headers.insert(
-            "x-upload-content-type",
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        let content_length = HeaderValue::from_str(&encrypted_content.len().to_string())
-            .map_err(|_| DriveError::InvalidResponse)?;
-        headers.insert("x-upload-content-length", content_length);
-
-        let response = self
-            .http
-            .post(url)
-            .headers(headers)
-            .json(&metadata)
-            .send()
-            .await?
-            .error_for_status()?;
-        let upload_location = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or(DriveError::MissingUploadLocation)?;
-        let upload_url = Url::parse(upload_location).map_err(|_| DriveError::InvalidResponse)?;
-        if upload_url.scheme() != "https" || upload_url.host_str() != Some("www.googleapis.com") {
-            return Err(DriveError::InvalidResponse);
-        }
-
-        let content_len = encrypted_content.len();
-        let range = if content_len == 0 {
-            "bytes */0".to_string()
-        } else {
-            format!("bytes 0-{}/{}", content_len - 1, content_len)
-        };
-        let mut upload_headers = self.auth_headers()?;
-        upload_headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        upload_headers.insert(
-            CONTENT_RANGE,
-            HeaderValue::from_str(&range).map_err(|_| DriveError::InvalidResponse)?,
-        );
-        let response = self
-            .http
-            .put(upload_url)
-            .headers(upload_headers)
-            .body(encrypted_content)
-            .send()
+        let upload_url = self
+            .initiate_resumable_upload(&metadata, encrypted_content.len())
             .await?;
-        Self::parse_object(response).await
+        self.upload_resumable_chunks(upload_url, &encrypted_content)
+            .await
     }
 
     async fn download(&self, file_id: &str) -> Result<Vec<u8>, DriveError> {

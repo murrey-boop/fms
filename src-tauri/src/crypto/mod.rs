@@ -12,6 +12,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::io::{Read, Write};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -111,7 +112,7 @@ pub fn create_vault(passphrase: &str) -> Result<VaultCreation, CryptoError> {
 pub fn unwrap_master_key_with_passphrase(
     keys: &VaultKeys,
     passphrase: &str,
-) -> Result<[u8; MASTER_KEY_LEN], CryptoError> {
+) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>, CryptoError> {
     let salt = decode_fixed::<16>(&keys.passphrase.salt_b64)?;
     let nonce = decode_fixed::<24>(&keys.passphrase.nonce_b64)?;
     let ciphertext = B64
@@ -125,20 +126,20 @@ pub fn unwrap_master_key_with_passphrase(
         keys.passphrase.parallelism,
     )?;
     let mk = decrypt_key_material(&kek, &nonce, &ciphertext)?;
-    to_fixed_32(&mk)
+    to_fixed_32_zeroizing(&mk)
 }
 
 pub fn unwrap_master_key_with_recovery_key(
     keys: &VaultKeys,
     recovery_key_display: &str,
-) -> Result<[u8; MASTER_KEY_LEN], CryptoError> {
-    let recovery_key = parse_recovery_key(recovery_key_display)?;
+) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>, CryptoError> {
+    let recovery_key = Zeroizing::new(parse_recovery_key(recovery_key_display)?);
     let nonce = decode_fixed::<24>(&keys.recovery.nonce_b64)?;
     let ciphertext = B64
         .decode(keys.recovery.ciphertext_b64.as_bytes())
         .map_err(|_| CryptoError::InvalidKeyMaterial)?;
     let mk = decrypt_key_material(&recovery_key, &nonce, &ciphertext)?;
-    to_fixed_32(&mk)
+    to_fixed_32_zeroizing(&mk)
 }
 
 pub fn rewrap_master_key_with_new_passphrase(
@@ -159,10 +160,10 @@ pub fn rewrap_master_key_with_new_passphrase(
 pub fn derive_subkey(
     master_key: &[u8; MASTER_KEY_LEN],
     info: &[u8],
-) -> Result<[u8; 32], CryptoError> {
+) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let hk = Hkdf::<Sha256>::new(None, master_key);
-    let mut out = [0u8; 32];
-    hk.expand(info, &mut out)
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(info, out.as_mut())
         .map_err(|_| CryptoError::InvalidKeyMaterial)?;
     Ok(out)
 }
@@ -172,9 +173,20 @@ pub fn encrypt_file(
     metadata: &FileMetadata,
     plaintext: &[u8],
 ) -> Result<EncryptedVaultFile, CryptoError> {
-    let dek = random_key();
+    let mut bytes = Vec::with_capacity(plaintext.len() + 256);
+    encrypt_stream(file_wrap_key, metadata, std::io::Cursor::new(plaintext), &mut bytes)?;
+    Ok(EncryptedVaultFile { bytes })
+}
+
+pub fn encrypt_stream<R: Read, W: Write>(
+    file_wrap_key: &[u8; 32],
+    metadata: &FileMetadata,
+    mut reader: R,
+    mut writer: W,
+) -> Result<(), CryptoError> {
+    let dek = Zeroizing::new(random_key());
     let wrapped_dek_nonce = random_nonce_24();
-    let wrapped_dek = encrypt_key_material(file_wrap_key, &wrapped_dek_nonce, &dek)?;
+    let wrapped_dek = encrypt_key_material(file_wrap_key, &wrapped_dek_nonce, dek.as_ref())?;
 
     let mut header_aad = Vec::new();
     header_aad.extend_from_slice(MAGIC);
@@ -190,128 +202,148 @@ pub fn encrypt_file(
     let metadata_nonce = random_nonce_24();
     let metadata_ciphertext = encrypt_metadata(&dek, &metadata_nonce, &header_aad, metadata)?;
 
-    let mut file_bytes = Vec::new();
-    file_bytes.extend_from_slice(&header_aad);
-    file_bytes.extend_from_slice(&metadata_nonce);
-    file_bytes.extend_from_slice(&(metadata_ciphertext.len() as u32).to_le_bytes());
-    file_bytes.extend_from_slice(&metadata_ciphertext);
+    write_all_crypto(&mut writer, &header_aad)?;
+    write_all_crypto(&mut writer, &metadata_nonce)?;
+    write_all_crypto(&mut writer, &(metadata_ciphertext.len() as u32).to_le_bytes())?;
+    write_all_crypto(&mut writer, &metadata_ciphertext)?;
 
-    let stream_cipher = XChaCha20Poly1305::new(Key::from_slice(&dek));
+    let stream_cipher = XChaCha20Poly1305::new(Key::from_slice(dek.as_ref()));
     let mut encryptor =
         EncryptorBE32::from_aead(stream_cipher, GenericArray::from_slice(&stream_nonce));
-    if plaintext.is_empty() {
+
+    let mut current = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
+    let mut current_len = read_chunk_fill(&mut reader, &mut current)?;
+    if current_len == 0 {
         let empty = encryptor
             .encrypt_last(&[][..])
             .map_err(|_| CryptoError::Aead)?;
-        file_bytes.extend_from_slice(&(empty.len() as u32).to_le_bytes());
-        file_bytes.extend_from_slice(&empty);
-    } else {
-        let chunks = plaintext.chunks(CHUNK_SIZE).collect::<Vec<_>>();
-        for chunk in chunks.iter().take(chunks.len().saturating_sub(1)) {
-            let ciphertext = encryptor
-                .encrypt_next(*chunk)
-                .map_err(|_| CryptoError::Aead)?;
-            file_bytes.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
-            file_bytes.extend_from_slice(&ciphertext);
-        }
-        let last_chunk = chunks
-            .last()
-            .copied()
-            .ok_or(CryptoError::InvalidChunkStream)?;
-        let final_ciphertext = encryptor
-            .encrypt_last(last_chunk)
-            .map_err(|_| CryptoError::Aead)?;
-        file_bytes.extend_from_slice(&(final_ciphertext.len() as u32).to_le_bytes());
-        file_bytes.extend_from_slice(&final_ciphertext);
+        write_all_crypto(&mut writer, &(empty.len() as u32).to_le_bytes())?;
+        write_all_crypto(&mut writer, &empty)?;
+        return Ok(());
     }
 
-    Ok(EncryptedVaultFile { bytes: file_bytes })
+    let mut next = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
+    loop {
+        let next_len = read_chunk_fill(&mut reader, &mut next)?;
+        if next_len == 0 {
+            let final_ciphertext = encryptor
+                .encrypt_last(&current[..current_len])
+                .map_err(|_| CryptoError::Aead)?;
+            write_all_crypto(&mut writer, &(final_ciphertext.len() as u32).to_le_bytes())?;
+            write_all_crypto(&mut writer, &final_ciphertext)?;
+            break;
+        }
+        let ciphertext = encryptor
+            .encrypt_next(&current[..current_len])
+            .map_err(|_| CryptoError::Aead)?;
+        write_all_crypto(&mut writer, &(ciphertext.len() as u32).to_le_bytes())?;
+        write_all_crypto(&mut writer, &ciphertext)?;
+        std::mem::swap(&mut current, &mut next);
+        current_len = next_len;
+    }
+
+    Ok(())
 }
 
 pub fn decrypt_file(
     file_wrap_key: &[u8; 32],
     encrypted: &EncryptedVaultFile,
 ) -> Result<DecryptedVaultFile, CryptoError> {
-    let mut cursor = 0usize;
-    let magic = read_exact(&encrypted.bytes, &mut cursor, 4)?;
-    if magic != MAGIC {
+    let mut plaintext = Vec::new();
+    let metadata = decrypt_stream(
+        file_wrap_key,
+        std::io::Cursor::new(&encrypted.bytes),
+        &mut plaintext,
+    )?;
+    Ok(DecryptedVaultFile {
+        metadata,
+        plaintext,
+    })
+}
+
+pub fn decrypt_stream<R: Read, W: Write>(
+    file_wrap_key: &[u8; 32],
+    mut reader: R,
+    mut writer: W,
+) -> Result<FileMetadata, CryptoError> {
+    let magic = read_exact_from(&mut reader, 4)?;
+    if magic.as_slice() != MAGIC {
         return Err(CryptoError::InvalidHeader);
     }
 
-    let version = read_u8(&encrypted.bytes, &mut cursor)?;
+    let version = read_u8_from(&mut reader)?;
     if version != VERSION {
         return Err(CryptoError::InvalidHeader);
     }
 
-    let wrapped_dek_nonce = to_fixed_24(read_exact(&encrypted.bytes, &mut cursor, 24)?)?;
-    let wrapped_dek_len = read_u32(&encrypted.bytes, &mut cursor)? as usize;
-    let wrapped_dek = read_exact(&encrypted.bytes, &mut cursor, wrapped_dek_len)?;
-    let stream_nonce_len = read_u8(&encrypted.bytes, &mut cursor)? as usize;
-    let stream_nonce = read_exact(&encrypted.bytes, &mut cursor, stream_nonce_len)?;
+    let wrapped_dek_nonce = to_fixed_24(&read_exact_from(&mut reader, 24)?)?;
+    let wrapped_dek_len = read_u32_from(&mut reader)? as usize;
+    if wrapped_dek_len > 1024 {
+        return Err(CryptoError::InvalidHeader);
+    }
+    let wrapped_dek = read_exact_from(&mut reader, wrapped_dek_len)?;
+    let stream_nonce_len = read_u8_from(&mut reader)? as usize;
+    if stream_nonce_len != 19 {
+        return Err(CryptoError::InvalidHeader);
+    }
+    let stream_nonce = read_exact_from(&mut reader, stream_nonce_len)?;
 
     let mut header_aad = Vec::new();
     header_aad.extend_from_slice(MAGIC);
     header_aad.push(version);
     header_aad.extend_from_slice(&wrapped_dek_nonce);
     header_aad.extend_from_slice(&(wrapped_dek_len as u32).to_le_bytes());
-    header_aad.extend_from_slice(wrapped_dek);
+    header_aad.extend_from_slice(&wrapped_dek);
     header_aad.push(stream_nonce_len as u8);
-    header_aad.extend_from_slice(stream_nonce);
+    header_aad.extend_from_slice(&stream_nonce);
 
-    let metadata_nonce = to_fixed_24(read_exact(&encrypted.bytes, &mut cursor, 24)?)?;
-    let metadata_len = read_u32(&encrypted.bytes, &mut cursor)? as usize;
-    let metadata_ciphertext = read_exact(&encrypted.bytes, &mut cursor, metadata_len)?;
+    let metadata_nonce = to_fixed_24(&read_exact_from(&mut reader, 24)?)?;
+    let metadata_len = read_u32_from(&mut reader)? as usize;
+    if metadata_len > 1024 * 1024 {
+        return Err(CryptoError::InvalidHeader);
+    }
+    let metadata_ciphertext = read_exact_from(&mut reader, metadata_len)?;
 
-    let dek = decrypt_key_material(file_wrap_key, &wrapped_dek_nonce, wrapped_dek)?;
-    let dek_array = to_fixed_32(&dek)?;
+    let dek = decrypt_key_material(file_wrap_key, &wrapped_dek_nonce, &wrapped_dek)?;
+    let dek_array = to_fixed_32_zeroizing(&dek)?;
     let metadata = decrypt_metadata(
         &dek_array,
         &metadata_nonce,
         &header_aad,
-        metadata_ciphertext,
+        &metadata_ciphertext,
     )?;
 
     let mut decryptor = DecryptorBE32::from_aead(
-        XChaCha20Poly1305::new(Key::from_slice(&dek_array)),
-        GenericArray::from_slice(stream_nonce),
+        XChaCha20Poly1305::new(Key::from_slice(dek_array.as_ref())),
+        GenericArray::from_slice(&stream_nonce),
     );
-    let mut ciphertext_chunks = Vec::new();
-    while cursor < encrypted.bytes.len() {
-        let clen = read_u32(&encrypted.bytes, &mut cursor)? as usize;
-        if clen == 0 {
-            return Err(CryptoError::InvalidChunkStream);
-        }
-        let chunk = read_exact(&encrypted.bytes, &mut cursor, clen)?;
-        ciphertext_chunks.push(chunk.to_vec());
-    }
 
-    if ciphertext_chunks.is_empty() {
-        return Err(CryptoError::InvalidChunkStream);
-    }
-
-    let mut plaintext = Vec::new();
-    for chunk in ciphertext_chunks
-        .iter()
-        .take(ciphertext_chunks.len().saturating_sub(1))
-    {
-        let dec = decryptor
-            .decrypt_next(chunk.as_slice())
-            .map_err(|_| CryptoError::Aead)?;
-        plaintext.extend_from_slice(&dec);
-    }
-
-    let final_chunk = ciphertext_chunks
-        .last()
+    let mut current = read_next_chunk(&mut reader)?
         .ok_or(CryptoError::InvalidChunkStream)?;
-    let final_plaintext = decryptor
-        .decrypt_last(final_chunk.as_slice())
-        .map_err(|_| CryptoError::Aead)?;
-    plaintext.extend_from_slice(&final_plaintext);
+    loop {
+        match read_next_chunk(&mut reader)? {
+            Some(next) => {
+                let dec = Zeroizing::new(
+                    decryptor
+                        .decrypt_next(current.as_slice())
+                        .map_err(|_| CryptoError::Aead)?,
+                );
+                write_all_crypto(&mut writer, &dec)?;
+                current = next;
+            }
+            None => {
+                let final_plaintext = Zeroizing::new(
+                    decryptor
+                        .decrypt_last(current.as_slice())
+                        .map_err(|_| CryptoError::Aead)?,
+                );
+                write_all_crypto(&mut writer, &final_plaintext)?;
+                break;
+            }
+        }
+    }
 
-    Ok(DecryptedVaultFile {
-        metadata,
-        plaintext,
-    })
+    Ok(metadata)
 }
 
 fn wrap_master_with_passphrase(
@@ -384,10 +416,11 @@ fn decrypt_key_material(
     key: &[u8; 32],
     nonce: &[u8; 24],
     ciphertext: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
     cipher
         .decrypt(XNonce::from_slice(nonce), ciphertext)
+        .map(Zeroizing::new)
         .map_err(|_| CryptoError::Aead)
 }
 
@@ -397,7 +430,7 @@ fn encrypt_metadata(
     aad: &[u8],
     metadata: &FileMetadata,
 ) -> Result<Vec<u8>, CryptoError> {
-    let bytes = serde_json::to_vec(metadata)?;
+    let bytes = Zeroizing::new(serde_json::to_vec(metadata)?);
     let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
     cipher
         .encrypt(
@@ -414,15 +447,17 @@ fn decrypt_metadata(
     ciphertext: &[u8],
 ) -> Result<FileMetadata, CryptoError> {
     let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
-    let plain = cipher
-        .decrypt(
-            XNonce::from_slice(nonce),
-            chacha20poly1305::aead::Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::Aead)?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| CryptoError::Aead)?,
+    );
     Ok(serde_json::from_slice(&plain)?)
 }
 
@@ -483,35 +518,84 @@ fn to_fixed_32(input: &[u8]) -> Result<[u8; 32], CryptoError> {
         .map_err(|_| CryptoError::InvalidKeyMaterial)
 }
 
+fn to_fixed_32_zeroizing(input: &[u8]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    let arr: [u8; 32] = input
+        .try_into()
+        .map_err(|_| CryptoError::InvalidKeyMaterial)?;
+    Ok(Zeroizing::new(arr))
+}
+
 fn to_fixed_24(input: &[u8]) -> Result<[u8; 24], CryptoError> {
     input.try_into().map_err(|_| CryptoError::InvalidHeader)
 }
 
-fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, CryptoError> {
-    let out = *bytes.get(*cursor).ok_or(CryptoError::InvalidHeader)?;
-    *cursor += 1;
-    Ok(out)
+fn write_all_crypto<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), CryptoError> {
+    writer.write_all(bytes).map_err(|_| CryptoError::InvalidHeader)
 }
 
-fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, CryptoError> {
-    let raw = read_exact(bytes, cursor, 4)?;
-    Ok(u32::from_le_bytes(
-        raw.try_into().map_err(|_| CryptoError::InvalidHeader)?,
-    ))
-}
-
-fn read_exact<'a>(
-    bytes: &'a [u8],
-    cursor: &mut usize,
-    len: usize,
-) -> Result<&'a [u8], CryptoError> {
-    let end = cursor.saturating_add(len);
-    if end > bytes.len() {
-        return Err(CryptoError::InvalidHeader);
+fn read_chunk_fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, CryptoError> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let read = reader
+            .read(&mut buf[total..])
+            .map_err(|_| CryptoError::InvalidChunkStream)?;
+        if read == 0 {
+            break;
+        }
+        total += read;
     }
-    let out = &bytes[*cursor..end];
-    *cursor = end;
-    Ok(out)
+    Ok(total)
+}
+
+fn read_u8_from<R: Read>(reader: &mut R) -> Result<u8, CryptoError> {
+    let mut buf = [0u8; 1];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|_| CryptoError::InvalidHeader)?;
+    Ok(buf[0])
+}
+
+fn read_u32_from<R: Read>(reader: &mut R) -> Result<u32, CryptoError> {
+    let mut buf = [0u8; 4];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|_| CryptoError::InvalidHeader)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_exact_from<R: Read>(reader: &mut R, len: usize) -> Result<Vec<u8>, CryptoError> {
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|_| CryptoError::InvalidHeader)?;
+    Ok(buf)
+}
+
+fn read_next_chunk<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, CryptoError> {
+    let mut len_buf = [0u8; 4];
+    let mut read = 0usize;
+    while read < 4 {
+        let n = reader
+            .read(&mut len_buf[read..])
+            .map_err(|_| CryptoError::InvalidChunkStream)?;
+        if n == 0 {
+            return if read == 0 {
+                Ok(None)
+            } else {
+                Err(CryptoError::InvalidChunkStream)
+            };
+        }
+        read += n;
+    }
+    let clen = u32::from_le_bytes(len_buf) as usize;
+    if clen == 0 || clen > CHUNK_SIZE + 1024 {
+        return Err(CryptoError::InvalidChunkStream);
+    }
+    let mut chunk = vec![0u8; clen];
+    reader
+        .read_exact(&mut chunk)
+        .map_err(|_| CryptoError::InvalidChunkStream)?;
+    Ok(Some(chunk))
 }
 
 #[cfg(test)]
@@ -588,5 +672,39 @@ mod tests {
         assert_eq!(mk_before, mk_after);
         assert_eq!(vault.keys.recovery, rewrapped.recovery);
         assert_ne!(vault.keys.passphrase, rewrapped.passphrase);
+    }
+
+    #[test]
+    fn streaming_encryption_handles_multichunk_interoperability() {
+        let vault = create_vault("stream-pass").expect("vault");
+        let mk = unwrap_master_key_with_passphrase(&vault.keys, "stream-pass").expect("mk");
+        let file_wrap_key = derive_subkey(&mk, b"file-wrap").expect("subkey");
+        let plaintext = vec![0x42u8; super::CHUNK_SIZE + 512];
+        let metadata = FileMetadata {
+            rel_path: "large/bundle.bin".to_string(),
+            original_name: "bundle.bin".to_string(),
+            size: plaintext.len() as u64,
+            plaintext_mtime: 100,
+            plaintext_hash: "abc".to_string(),
+        };
+
+        let mut encrypted_bytes = Vec::new();
+        super::encrypt_stream(
+            &file_wrap_key,
+            &metadata,
+            std::io::Cursor::new(&plaintext),
+            &mut encrypted_bytes,
+        )
+        .expect("stream encrypt");
+
+        let decrypted = super::decrypt_file(
+            &file_wrap_key,
+            &super::EncryptedVaultFile {
+                bytes: encrypted_bytes,
+            },
+        )
+        .expect("file decrypt");
+        assert_eq!(decrypted.metadata, metadata);
+        assert_eq!(decrypted.plaintext, plaintext);
     }
 }

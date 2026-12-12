@@ -76,6 +76,7 @@ impl AuthRuntime {
             (*state, next),
             (AuthState::SignedOut, AuthState::Refreshing)
                 | (AuthState::Authorized, AuthState::Refreshing)
+                | (AuthState::Authorized, AuthState::AuthRequired)
                 | (AuthState::Authorized, AuthState::SignedOut)
                 | (AuthState::Refreshing, AuthState::Authorized)
                 | (AuthState::Refreshing, AuthState::AuthRequired)
@@ -157,6 +158,7 @@ impl TokenStore for CredentialManagerTokenStore {
 pub struct GoogleOAuthClient {
     client_id: String,
     http: Client,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl GoogleOAuthClient {
@@ -168,6 +170,7 @@ impl GoogleOAuthClient {
         Ok(Self {
             client_id,
             http: Client::new(),
+            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -175,6 +178,7 @@ impl GoogleOAuthClient {
         Self {
             client_id: client_id.into(),
             http: Client::new(),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -211,6 +215,7 @@ impl GoogleOAuthClient {
     }
 
     pub async fn access_token(&self, store: &dyn TokenStore) -> Result<String, AuthError> {
+        let _guard = self.refresh_lock.lock().await;
         let tokens = store.load()?.ok_or(AuthError::AuthenticationRequired)?;
         let now = unix_time();
         if tokens.expires_at > now.saturating_add(60) {
@@ -295,44 +300,71 @@ async fn accept_callback(
     listener: &TcpListener,
     expected_state: &str,
 ) -> Result<Callback, AuthError> {
-    let (stream, _) = listener.accept().await?;
-    read_callback(stream, expected_state).await
+    loop {
+        let (stream, _) = listener.accept().await?;
+        match read_callback(stream, expected_state).await {
+            CallbackOutcome::Accepted(callback) => return Ok(callback),
+            CallbackOutcome::Ignore => continue,
+            CallbackOutcome::Error(error) => return Err(error),
+        }
+    }
 }
 
-async fn read_callback(mut stream: TcpStream, expected_state: &str) -> Result<Callback, AuthError> {
-    let mut request_line = Vec::with_capacity(256);
+enum CallbackOutcome {
+    Accepted(Callback),
+    Ignore,
+    Error(AuthError),
+}
+
+async fn read_callback(mut stream: TcpStream, expected_state: &str) -> CallbackOutcome {
+    let mut request_buf = Vec::with_capacity(512);
     loop {
-        let mut byte = [0u8; 1];
-        let bytes_read = stream.read(&mut byte).await?;
+        let mut chunk = [0u8; 512];
+        let bytes_read = match stream.read(&mut chunk).await {
+            Ok(n) => n,
+            Err(error) => return CallbackOutcome::Error(AuthError::CallbackIo(error)),
+        };
         if bytes_read == 0 {
             break;
         }
-        request_line.push(byte[0]);
-        if byte[0] == b'\n' {
+        request_buf.extend_from_slice(&chunk[..bytes_read]);
+        if request_buf.windows(4).any(|w| w == b"\r\n\r\n")
+            || request_buf.windows(2).any(|w| w == b"\n\n")
+        {
             break;
         }
-        if request_line.len() >= 8192 {
-            return Err(AuthError::InvalidCallback);
+        if request_buf.len() >= 16_384 {
+            let _ = write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth request.").await;
+            return CallbackOutcome::Error(AuthError::InvalidCallback);
         }
     }
-    stream
-        .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nVault Sync sign-in response received. You can close this tab.\n",
-        )
-        .await?;
 
-    let request_line =
-        std::str::from_utf8(&request_line).map_err(|_| AuthError::InvalidCallback)?;
+    let request_text = match std::str::from_utf8(&request_buf) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth request.").await;
+            return CallbackOutcome::Error(AuthError::InvalidCallback);
+        }
+    };
+    let request_line = request_text.lines().next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().ok_or(AuthError::InvalidCallback)?;
-    let target = parts.next().ok_or(AuthError::InvalidCallback)?;
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
     if method != "GET" {
-        return Err(AuthError::InvalidCallback);
+        let _ = write_http_response(&mut stream, "405 Method Not Allowed", "Method not allowed.").await;
+        return CallbackOutcome::Error(AuthError::InvalidCallback);
     }
-    let callback_url =
-        Url::parse(&format!("http://localhost{target}")).map_err(|_| AuthError::InvalidCallback)?;
+
+    let callback_url = match Url::parse(&format!("http://localhost{target}")) {
+        Ok(url) => url,
+        Err(_) => {
+            let _ = write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth callback.").await;
+            return CallbackOutcome::Error(AuthError::InvalidCallback);
+        }
+    };
     if callback_url.path() != "/oauth2callback" {
-        return Err(AuthError::InvalidCallback);
+        let _ = write_http_response(&mut stream, "404 Not Found", "Not found.").await;
+        return CallbackOutcome::Ignore;
     }
 
     let mut returned_state = None;
@@ -347,14 +379,40 @@ async fn read_callback(mut stream: TcpStream, expected_state: &str) -> Result<Ca
         }
     }
     if denied {
-        return Err(AuthError::AuthorizationDenied);
+        let _ = write_http_response(&mut stream, "403 Forbidden", "Google authorization was denied.").await;
+        return CallbackOutcome::Error(AuthError::AuthorizationDenied);
     }
     if returned_state.as_deref() != Some(expected_state) {
-        return Err(AuthError::InvalidCallback);
+        let _ = write_http_response(&mut stream, "400 Bad Request", "OAuth state mismatch.").await;
+        return CallbackOutcome::Error(AuthError::InvalidCallback);
     }
-    Ok(Callback {
-        code: code.ok_or(AuthError::InvalidCallback)?,
-    })
+    let Some(code) = code else {
+        let _ = write_http_response(&mut stream, "400 Bad Request", "Missing authorization code.").await;
+        return CallbackOutcome::Error(AuthError::InvalidCallback);
+    };
+
+    if let Err(error) = write_http_response(
+        &mut stream,
+        "200 OK",
+        "Vault Sync sign-in response received. You can close this tab.",
+    )
+    .await
+    {
+        return CallbackOutcome::Error(AuthError::CallbackIo(error));
+    }
+    CallbackOutcome::Accepted(Callback { code })
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}\n",
+        body.len() + 1
+    );
+    stream.write_all(response.as_bytes()).await
 }
 
 #[derive(Deserialize)]
@@ -511,5 +569,45 @@ mod tests {
         let result = accept_callback(&listener, "expected").await;
         client.await.expect("callback sender");
         assert!(matches!(result, Err(AuthError::InvalidCallback)));
+    }
+
+    #[tokio::test]
+    async fn callback_ignores_favicon_and_accepts_valid_callback() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind callback");
+        let address = listener.local_addr().expect("callback address");
+        let client = tokio::spawn(async move {
+            let mut favicon = TcpStream::connect(address).await.expect("connect favicon");
+            favicon
+                .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("send favicon");
+            drop(favicon);
+
+            let mut valid = TcpStream::connect(address).await.expect("connect valid");
+            valid
+                .write_all(
+                    b"GET /oauth2callback?code=ok-code&state=expected HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                )
+                .await
+                .expect("send valid");
+        });
+
+        let result = accept_callback(&listener, "expected").await.expect("accepted");
+        client.await.expect("callback sender");
+        assert_eq!(result.code, "ok-code");
+    }
+
+    #[test]
+    fn authorized_can_transition_to_auth_required() {
+        let runtime = AuthRuntime::default();
+        runtime
+            .restore_from_credentials(true)
+            .expect("restore authorized");
+        runtime
+            .transition(AuthState::AuthRequired)
+            .expect("authorized to auth_required");
+        assert_eq!(runtime.state().expect("state"), AuthState::AuthRequired);
     }
 }
