@@ -4,7 +4,7 @@ Vault Sync is an offline-first encrypted Windows file manager built with **Tauri
 
 ## Status
 
-Phases 1–5 are implemented; Phases 6–7 (`audit`, `retention`, `publish`) are planned:
+Phases 1–7 are implemented:
 
 - Tauri 2 + React/TS + Tailwind v4 semantic theme tokens
 - Managed Rust backend state (`PendingVault`, `VaultSession`, `AuthRuntime`, `DbRuntime`, `SyncController`)
@@ -18,6 +18,10 @@ Phases 1–5 are implemented; Phases 6–7 (`audit`, `retention`, `publish`) are
 - Google Drive v3 client for root `VaultSync` discovery/creation, 1 MiB chunked resumable ciphertext uploads, downloads, change pages, `op_id` lookup, and trash
 - Sync engine with 9-row conflict decision matrix, mass-delete guard, exponential backoff/dead-letter retry policy, `in_progress` crash recovery, `unlock`/`lock`/`sync_now` controls, system tray, and 10 s clean shutdown drain
 - Disaster recovery with `VaultSync` Drive layout, encrypted `VACUUM INTO` DB snapshots (local + optional second location + Drive), encrypted manifest segments, `data/*.vault` header rebuild fallback, `verify_vault`, and `restore_vault` wizard
+- Hash-chained `audit_log` (`verify_audit_chain`, CSV/PDF export, encrypted `_meta/audit/` segments)
+- Retention policy, soft-delete Trash, version history, permanent purge, and legal hold
+- Optional `PublishProvider` boundary (disabled by default; explicit unencrypted confirmation)
+- Compliance and privacy documentation (`docs/COMPLIANCE.md`, `docs/PRIVACY_NOTICE.md`)
 
 Real-account acceptance testing requires a Google OAuth Desktop client ID (`VAULT_SYNC_GOOGLE_CLIENT_ID`).
 
@@ -48,8 +52,21 @@ your system is in a partial-upgrade state (older `libjxl` soname installed). Upd
 sudo pacman -Syu
 ```
 
-## Architecture, security, and UI docs
+## Security & Release Checklist
+
+- [x] Client-side XChaCha20-Poly1305 STREAM encryption + Argon2id passphrase & Base32 recovery envelopes
+- [x] SQLCipher-encrypted local SQLite database with `PRAGMA integrity_check`
+- [x] OAuth 2.0 PKCE (`drive.file` scope only) + OS Credential Manager storage (`keyring`)
+- [x] Strict Tauri CSP (`default-src 'self'`) and minimal capabilities (`core:default`, `opener:default`)
+- [x] `cargo clippy --all-targets -- -D warnings` clean and unit/scenario tests passing
+- [ ] Run `cargo audit` in CI (requires online advisory DB)
+- [ ] Sign Windows MSI/NSIS installer with Authenticode certificate before distribution
+- [ ] Complete live Google OAuth Desktop account test (`VAULT_SYNC_GOOGLE_CLIENT_ID`)
+
+## Architecture, security, compliance, and UI docs
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - [docs/SECURITY.md](docs/SECURITY.md)
+- [docs/COMPLIANCE.md](docs/COMPLIANCE.md)
+- [docs/PRIVACY_NOTICE.md](docs/PRIVACY_NOTICE.md)
 - [ui-registry.md](ui-registry.md)

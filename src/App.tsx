@@ -55,6 +55,28 @@ type RestoreReport = {
   downloaded_files: number;
 };
 
+type AuditEntry = {
+  id: number;
+  ts: number;
+  actor: string;
+  event: string;
+  object_ref: string | null;
+  result: string;
+};
+
+type AuditVerification = {
+  valid: boolean;
+  checked_entries: number;
+  broken_at_id: number | null;
+};
+
+type RetentionPolicy = {
+  scope: string;
+  trash_days: number;
+  keep_versions: number;
+  keep_days: number;
+};
+
 type AuthState = "signed_out" | "authorized" | "refreshing" | "auth_required";
 
 const buttonBase =
@@ -95,6 +117,21 @@ function App() {
   const [restoreMode, setRestoreMode] = useState<"download_all" | "on_demand">("download_all");
   const [restoreBusy, setRestoreBusy] = useState(false);
 
+  const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [auditVerification, setAuditVerification] = useState<AuditVerification | null>(null);
+  const [exportPath, setExportPath] = useState("audit-export.csv");
+  const [holdPrefix, setHoldPrefix] = useState("");
+  const [currentPassphrase, setCurrentPassphrase] = useState("");
+  const [newPassphrase, setNewPassphrase] = useState("");
+  const [policy, setPolicy] = useState<RetentionPolicy>({
+    scope: "default",
+    trash_days: 30,
+    keep_versions: 10,
+    keep_days: 90,
+  });
+  const [settingsMessage, setSettingsMessage] = useState<string | null>(null);
+  const [kioskMode, setKioskMode] = useState(false);
+
   const [authState, setAuthState] = useState<AuthState>("signed_out");
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -118,6 +155,12 @@ function App() {
       invoke<boolean>("get_vault_lock_state")
         .then(setVaultUnlocked)
         .catch((error: unknown) => errors.push(`Lock state: ${String(error)}`)),
+      invoke<AuditEntry[]>("list_audit_log", { limit: 25 })
+        .then(setAuditEntries)
+        .catch(() => {}),
+      invoke<RetentionPolicy>("get_retention_policy")
+        .then(setPolicy)
+        .catch(() => {}),
       invoke<AuthState>("get_auth_state")
         .then(setAuthState)
         .catch((error: unknown) => setAuthError(String(error))),
@@ -300,6 +343,91 @@ function App() {
       setBackendError(String(error));
     } finally {
       setRestoreBusy(false);
+    }
+  }
+
+  async function handleVerifyAudit() {
+    setBackendError(null);
+    try {
+      const res = await invoke<AuditVerification>("verify_audit_chain");
+      setAuditVerification(res);
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function handleExportAudit(format: "csv" | "pdf") {
+    setBackendError(null);
+    try {
+      const saved = await invoke<string>("export_audit", {
+        format,
+        outputPath: exportPath,
+      });
+      setSettingsMessage(`Audit log exported to ${saved}`);
+      await loadInitialState();
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function handleLegalHold(hold: boolean) {
+    if (!holdPrefix.trim()) return;
+    setBackendError(null);
+    try {
+      const count = await invoke<number>("set_legal_hold", {
+        pathPrefix: holdPrefix.trim(),
+        hold,
+      });
+      setSettingsMessage(
+        `${hold ? "Legal hold set" : "Legal hold cleared"} on ${count} tracked item(s).`
+      );
+      await loadInitialState();
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function handleChangePassphrase(event: FormEvent) {
+    event.preventDefault();
+    setBackendError(null);
+    setSettingsMessage(null);
+    try {
+      await invoke("change_passphrase", {
+        currentPassphrase,
+        newPassphrase,
+      });
+      setCurrentPassphrase("");
+      setNewPassphrase("");
+      setSettingsMessage("Passphrase updated (master key re-wrapped).");
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function handleSaveRetention(event: FormEvent) {
+    event.preventDefault();
+    setBackendError(null);
+    setSettingsMessage(null);
+    try {
+      await invoke("set_retention_policy", {
+        trashDays: Number(policy.trash_days),
+        keepVersions: Number(policy.keep_versions),
+        keepDays: Number(policy.keep_days),
+      });
+      setSettingsMessage("Retention policy saved.");
+      await loadInitialState();
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function handleSoftDelete(relPath: string) {
+    setBackendError(null);
+    try {
+      await invoke("soft_delete", { relPath });
+      await loadInitialState();
+    } catch (error) {
+      setBackendError(String(error));
     }
   }
 
@@ -703,7 +831,16 @@ function App() {
                 <tr className="border-b border-border last:border-b-0" key={file.rel_path}>
                   <td className="p-3">{file.rel_path}</td>
                   <td className="p-3">{file.state}</td>
-                  <td className="p-3">{file.version}</td>
+                  <td className="p-3">
+                    <span>{file.version}</span>
+                    <button
+                      className="ml-3 text-xs text-destructive underline"
+                      onClick={() => void handleSoftDelete(file.rel_path)}
+                      type="button"
+                    >
+                      Trash
+                    </button>
+                  </td>
                 </tr>
               ))
             )}
@@ -724,6 +861,184 @@ function App() {
           </ul>
         </section>
       )}
+
+      <section className="space-y-3 rounded-lg border border-border bg-card p-4">
+        <h2 className="text-lg font-medium text-card-foreground">Audit log &amp; verification</h2>
+        <div className="flex flex-wrap items-end gap-2">
+          <button className={buttonBase} onClick={handleVerifyAudit} type="button">
+            Verify chain
+          </button>
+          <div className="min-w-48 flex-1 space-y-1">
+            <label className="block text-sm font-medium" htmlFor="audit-export-path">
+              Export file path
+            </label>
+            <input
+              className={inputClass}
+              id="audit-export-path"
+              onChange={(e) => setExportPath(e.target.value)}
+              type="text"
+              value={exportPath}
+            />
+          </div>
+          <button
+            className={buttonBase}
+            onClick={() => void handleExportAudit("csv")}
+            type="button"
+          >
+            Export CSV
+          </button>
+          <button
+            className={buttonBase}
+            onClick={() => void handleExportAudit("pdf")}
+            type="button"
+          >
+            Export PDF
+          </button>
+        </div>
+        {auditVerification && (
+          <p className="text-sm text-foreground" role="status">
+            Audit chain: <strong>{auditVerification.valid ? "VALID" : "TAMPERED"}</strong> (
+            {auditVerification.checked_entries} entries checked
+            {auditVerification.broken_at_id ? `, broken at #${auditVerification.broken_at_id}` : ""})
+          </p>
+        )}
+        <ul className="max-h-40 space-y-1 overflow-y-auto text-xs text-muted-foreground">
+          {auditEntries.length === 0 ? (
+            <li>No audit entries yet.</li>
+          ) : (
+            auditEntries.map((entry) => (
+              <li key={entry.id}>
+                #{entry.id} [{entry.ts}] <strong>{entry.event}</strong> ({entry.result}){" "}
+                {entry.object_ref ?? ""}
+              </li>
+            ))
+          )}
+        </ul>
+      </section>
+
+      <section className="space-y-4 rounded-lg border border-border bg-card p-4">
+        <h2 className="text-lg font-medium text-card-foreground">
+          Retention, legal hold &amp; settings
+        </h2>
+
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="min-w-56 flex-1 space-y-1">
+            <label className="block text-sm font-medium" htmlFor="legal-hold-prefix">
+              Matter / folder path for legal hold
+            </label>
+            <input
+              className={inputClass}
+              id="legal-hold-prefix"
+              onChange={(e) => setHoldPrefix(e.target.value)}
+              placeholder="clients/acme"
+              type="text"
+              value={holdPrefix}
+            />
+          </div>
+          <button
+            className={buttonBase}
+            onClick={() => void handleLegalHold(true)}
+            type="button"
+          >
+            Set legal hold
+          </button>
+          <button
+            className={buttonBase}
+            onClick={() => void handleLegalHold(false)}
+            type="button"
+          >
+            Clear hold
+          </button>
+        </div>
+
+        <form className="grid gap-2 sm:grid-cols-4" onSubmit={handleSaveRetention}>
+          <label className="space-y-1 text-sm">
+            <span className="block font-medium">Trash days</span>
+            <input
+              className={inputClass}
+              min={1}
+              onChange={(e) =>
+                setPolicy((p) => ({ ...p, trash_days: Number(e.target.value) }))
+              }
+              type="number"
+              value={policy.trash_days}
+            />
+          </label>
+          <label className="space-y-1 text-sm">
+            <span className="block font-medium">Keep versions</span>
+            <input
+              className={inputClass}
+              min={1}
+              onChange={(e) =>
+                setPolicy((p) => ({ ...p, keep_versions: Number(e.target.value) }))
+              }
+              type="number"
+              value={policy.keep_versions}
+            />
+          </label>
+          <label className="space-y-1 text-sm">
+            <span className="block font-medium">Keep days</span>
+            <input
+              className={inputClass}
+              min={1}
+              onChange={(e) =>
+                setPolicy((p) => ({ ...p, keep_days: Number(e.target.value) }))
+              }
+              type="number"
+              value={policy.keep_days}
+            />
+          </label>
+          <div className="flex items-end">
+            <button className={buttonBase} type="submit">
+              Save policy
+            </button>
+          </div>
+        </form>
+
+        {vaultExists && (
+          <form className="grid gap-2 sm:grid-cols-3" onSubmit={handleChangePassphrase}>
+            <input
+              className={inputClass}
+              onChange={(e) => setCurrentPassphrase(e.target.value)}
+              placeholder="Current passphrase"
+              required
+              type="password"
+              value={currentPassphrase}
+            />
+            <input
+              className={inputClass}
+              onChange={(e) => setNewPassphrase(e.target.value)}
+              placeholder="New passphrase"
+              required
+              type="password"
+              value={newPassphrase}
+            />
+            <button className={buttonBase} type="submit">
+              Change passphrase
+            </button>
+          </form>
+        )}
+
+        <label className="flex items-center gap-2 text-sm text-foreground">
+          <input
+            checked={kioskMode}
+            onChange={(e) => setKioskMode(e.target.checked)}
+            type="checkbox"
+          />
+          <span>Kiosk / shared-PC mode (sign out and lock after use)</span>
+        </label>
+
+        {settingsMessage && (
+          <p className="text-sm text-foreground" role="status">
+            {settingsMessage}
+          </p>
+        )}
+        <p className="text-xs text-muted-foreground">
+          Cross-border notice: Encrypted ciphertext is stored in your own Google Drive
+          account, which Google may host outside Kenya. The vendor cannot read your files,
+          file names, or keys.
+        </p>
+      </section>
     </main>
   );
 }

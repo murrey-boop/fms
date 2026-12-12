@@ -1,4 +1,4 @@
-use crate::{auth, crypto, db, drive, sync, vault};
+use crate::{audit, auth, crypto, db, drive, retention, sync, vault};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -450,6 +450,355 @@ pub async fn restore_vault(
         .map_err(|_| "Vault session lock is unavailable.".to_string())?;
     *guard = Some(mk);
     Ok(report)
+}
+
+#[tauri::command]
+pub fn change_passphrase(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    current_passphrase: String,
+    new_passphrase: String,
+) -> Result<(), String> {
+    let current = Zeroizing::new(current_passphrase);
+    let next = Zeroizing::new(new_passphrase);
+    if next.is_empty() {
+        return Err("New passphrase cannot be empty.".to_string());
+    }
+    let key_path = vault_keys_path(&app)?;
+    let keys = vault::read_vault_keys(&key_path).map_err(|error| error.to_string())?;
+    let updated =
+        crypto::rewrap_master_key_with_new_passphrase(&keys, current.as_str(), next.as_str())
+            .map_err(|_| "Current passphrase is incorrect.".to_string())?;
+    let payload = serde_json::to_vec_pretty(&updated).map_err(|error| error.to_string())?;
+    let parent = key_path
+        .parent()
+        .ok_or_else(|| "Invalid vault key path.".to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut tmp, &payload).map_err(|error| error.to_string())?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    tmp.persist(&key_path).map_err(|error| error.error.to_string())?;
+
+    if ensure_db_open(&app, &db_runtime).is_ok() {
+        let now = sync::Clock::now_unix(&sync::SystemClock);
+        let actor = audit::default_actor();
+        let _ = db_runtime.with_conn(|conn| {
+            let _ = audit::append_audit_entry(
+                conn,
+                now,
+                &actor,
+                "passphrase_changed",
+                None,
+                "ok",
+                None,
+            );
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn soft_delete(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    rel_path: String,
+) -> Result<(), String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+    db_runtime
+        .with_conn(|conn| {
+            retention::soft_delete_file(conn, &rel_path, now, &actor)
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn restore_from_trash(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    rel_path: String,
+) -> Result<(), String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+    db_runtime
+        .with_conn(|conn| {
+            retention::restore_from_trash(conn, &rel_path, now, &actor)
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn purge(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    auth_runtime: State<'_, auth::AuthRuntime>,
+    rel_path: Option<String>,
+) -> Result<usize, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let access_token = get_drive_access_token(&app, &auth_runtime).await?;
+    let drive_client = drive::GoogleDriveClient::new(access_token);
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+
+    match rel_path {
+        Some(path) => {
+            let remote_ids = db_runtime
+                .with_conn(|conn| {
+                    let (file_id, remote_id, legal_hold): (i64, Option<String>, i64) = conn
+                        .query_row(
+                            "SELECT id, remote_id, legal_hold FROM files WHERE rel_path = ?1",
+                            [&path],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )?;
+                    if legal_hold != 0 {
+                        return Err(db::DbError::Integrity(
+                            retention::RetentionError::LegalHoldActive.to_string(),
+                        ));
+                    }
+                    let mut ids = Vec::new();
+                    if let Some(rid) = remote_id {
+                        ids.push(rid);
+                    }
+                    let mut stmt =
+                        conn.prepare("SELECT remote_id FROM file_versions WHERE file_id = ?1")?;
+                    let v_ids: Vec<Option<String>> = stmt
+                        .query_map([file_id], |row| row.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ids.extend(v_ids.into_iter().flatten());
+                    Ok((file_id, ids))
+                })
+                .map_err(|error| error.to_string())?;
+
+            for rid in remote_ids.1 {
+                drive::DriveApi::trash(&drive_client, &rid)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            db_runtime
+                .with_conn(|conn| {
+                    conn.execute("DELETE FROM sync_queue WHERE file_id = ?1", [remote_ids.0])?;
+                    conn.execute("DELETE FROM file_versions WHERE file_id = ?1", [remote_ids.0])?;
+                    conn.execute("DELETE FROM files WHERE id = ?1", [remote_ids.0])?;
+                    let _ = audit::append_audit_entry(
+                        conn,
+                        now,
+                        &actor,
+                        "delete_purged",
+                        Some(&path),
+                        "ok",
+                        None,
+                    );
+                    Ok(1usize)
+                })
+                .map_err(|error| error.to_string())
+        }
+        None => {
+            let policy = db_runtime
+                .with_conn(|conn| {
+                    retention::get_retention_policy(conn, "default")
+                        .map_err(|error| db::DbError::Integrity(error.to_string()))
+                })
+                .map_err(|error| error.to_string())?;
+            let cutoff = now - policy.trash_days * 86_400;
+            let candidates = db_runtime
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, rel_path, remote_id FROM files WHERE deleted_at IS NOT NULL AND deleted_at <= ?1 AND legal_hold = 0",
+                    )?;
+                    let rows = stmt.query_map([cutoff], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(db::DbError::from)
+                })
+                .map_err(|error| error.to_string())?;
+
+            let mut purged = 0usize;
+            for (fid, path, rid) in candidates {
+                if let Some(remote_id) = rid {
+                    drive::DriveApi::trash(&drive_client, &remote_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                db_runtime
+                    .with_conn(|conn| {
+                        conn.execute("DELETE FROM sync_queue WHERE file_id = ?1", [fid])?;
+                        conn.execute("DELETE FROM file_versions WHERE file_id = ?1", [fid])?;
+                        conn.execute("DELETE FROM files WHERE id = ?1", [fid])?;
+                        let _ = audit::append_audit_entry(
+                            conn,
+                            now,
+                            &actor,
+                            "delete_purged",
+                            Some(&path),
+                            "ok",
+                            None,
+                        );
+                        Ok(())
+                    })
+                    .map_err(|error| error.to_string())?;
+                purged += 1;
+            }
+            Ok(purged)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn set_legal_hold(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    path_prefix: String,
+    hold: bool,
+) -> Result<usize, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+    db_runtime
+        .with_conn(|conn| {
+            retention::set_legal_hold(conn, &path_prefix, hold, now, &actor)
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn list_versions(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    rel_path: String,
+) -> Result<Vec<retention::FileVersionRow>, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    db_runtime
+        .with_conn(|conn| {
+            retention::list_versions(conn, &rel_path)
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn verify_audit_chain(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<audit::AuditVerification, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    db_runtime
+        .with_conn(|conn| {
+            audit::verify_audit_chain(conn)
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn list_audit_log(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    limit: Option<usize>,
+) -> Result<Vec<audit::AuditEntry>, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    db_runtime
+        .with_conn(|conn| {
+            audit::list_audit_entries(conn, limit.unwrap_or(100))
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn export_audit(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    format: String,
+    output_path: String,
+) -> Result<String, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let target = PathBuf::from(output_path.trim());
+    if target.as_os_str().is_empty() {
+        return Err("Export path cannot be empty.".to_string());
+    }
+    let bytes = db_runtime
+        .with_conn(|conn| match format.as_str() {
+            "csv" => audit::export_audit_csv(conn)
+                .map(String::into_bytes)
+                .map_err(|error| db::DbError::Integrity(error.to_string())),
+            "pdf" => audit::export_audit_pdf(conn)
+                .map_err(|error| db::DbError::Integrity(error.to_string())),
+            _ => Err(db::DbError::Integrity(
+                "Format must be 'csv' or 'pdf'.".to_string(),
+            )),
+        })
+        .map_err(|error| error.to_string())?;
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+    }
+    std::fs::write(&target, &bytes).map_err(|error| error.to_string())?;
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+    let _ = db_runtime.with_conn(|conn| {
+        let _ = audit::append_audit_entry(
+            conn,
+            now,
+            &actor,
+            "export",
+            Some(&target.to_string_lossy()),
+            "ok",
+            Some(&format),
+        );
+        Ok(())
+    });
+    Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn get_retention_policy(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<retention::RetentionPolicy, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    db_runtime
+        .with_conn(|conn| {
+            retention::get_retention_policy(conn, "default")
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn set_retention_policy(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    trash_days: i64,
+    keep_versions: i64,
+    keep_days: i64,
+) -> Result<(), String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+    let policy = retention::RetentionPolicy {
+        scope: "default".to_string(),
+        trash_days: trash_days.max(1),
+        keep_versions: keep_versions.max(1),
+        keep_days: keep_days.max(1),
+    };
+    db_runtime
+        .with_conn(|conn| {
+            retention::set_retention_policy(conn, &policy, now, &actor)
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
 }
 
 async fn get_drive_access_token(

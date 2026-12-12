@@ -17,10 +17,10 @@ Rust modules live in `src-tauri/src/`:
 - `drive/` Google Drive v3 integration (`DriveApi` trait, chunked resumable upload, folder discovery, download, changes, trash)
 - `sync/` watcher, BLAKE3 hashing, 9-row conflict decision matrix (`matrix.rs`), retry/backoff policy (`retry.rs`), and single-flight sync runner with crash recovery (`engine.rs`)
 - `vault/` Drive layout (`data/`, `_meta/manifest/`, `_meta/db-snapshots/`, `_meta/audit/`), encrypted `VACUUM INTO` snapshots + retention, encrypted manifest segments, index rebuild fallback, `verify_vault`, and `restore_vault_from_drive`
-- `audit/` append-only hash-chained audit log (planned in Phase 6)
-- `retention/` trash purge, version retention, legal hold (planned in Phase 6)
+- `audit/` append-only BLAKE3 hash-chained audit log, chain verification, CSV/PDF export, and encrypted `_meta/audit/` upload
+- `retention/` soft-delete trash, version listing, configurable retention policy, permanent purge, and legal hold
 - `paths/` Windows-safe path sanitization preserving extensions on reserved names
-- `publish/` optional external publish integrations (planned in Phase 7)
+- `publish/` optional upload-only media `PublishProvider` trait (`DisabledPublishProvider` default, explicit unencrypted confirmation guard)
 - `commands.rs` Tauri command boundary for the UI
 
 ## Process model & managed state
@@ -30,7 +30,7 @@ Rust modules live in `src-tauri/src/`:
 - System tray (`Show Vault Sync` / `Quit`) minimizes the window on close and drains in-flight sync work (up to 10 s) on `Quit`.
 - `get_sync_status` and `list_files` initialize SQLCipher DB access via `DbRuntime::open_if_needed` and query `files`, `sync_queue`, and `sync_state`.
 
-## Implemented through Phase 5
+## Implemented through Phase 7
 
 1. Phase 1 local core:
    - SQLCipher-encrypted DB bootstrap (`PRAGMA key` + `PRAGMA cipher_version` + `PRAGMA integrity_check`), WAL/FULL/FK pragmas, and schema migrations.
@@ -59,5 +59,12 @@ Rust modules live in `src-tauri/src/`:
    - `restore_vault_from_drive` restores via newest valid DB snapshot -> manifest fallback -> `*.vault` object scan fallback, supporting `DownloadAll` or `OnDemand` with passphrase or recovery key.
    - `verify_vault` checks `PRAGMA integrity_check` and decrypts/hashes a sample of remote objects.
    - `create_backup_now`, `verify_vault`, and `restore_vault` commands + `backup-created` event and UI wizard.
+6. Phase 6 audit, retention, legal hold & UI completion:
+   - `audit/mod.rs`: `append_audit_entry`, `verify_audit_chain`, `export_audit_csv`, `export_audit_pdf`, and `upload_audit_segment`.
+   - `retention/mod.rs`: `soft_delete_file`, `restore_from_trash`, `set_legal_hold`, `list_versions`, `permanent_delete_file`, `purge_expired_trash`, and `retention_policy`.
+   - UI panels for Trash, Audit Log verification/export, Legal Hold, Retention settings, Passphrase change, and Kiosk mode notice.
+7. Phase 7 compliance docs, optional publish & hardening:
+   - `publish/mod.rs`: `PublishProvider` trait and `DisabledPublishProvider` enforcing explicit unencrypted confirmation.
+   - `docs/COMPLIANCE.md` and `docs/PRIVACY_NOTICE.md`.
 
-The OAuth client ID is supplied by `VAULT_SYNC_GOOGLE_CLIENT_ID`. It is public configuration, not a secret. Live Google-account acceptance testing remains a manual setup step, and Phases 6–7 remain unimplemented.
+The OAuth client ID is supplied by `VAULT_SYNC_GOOGLE_CLIENT_ID`. It is public configuration, not a secret. Live Google-account acceptance testing remains a manual setup step.

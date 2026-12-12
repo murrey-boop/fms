@@ -34,7 +34,12 @@ This document tracks implementation decisions from the project brief security mo
   - Interrupted uploads use idempotency `op_id` (`appProperties`) checked via `find_by_op_id` before re-uploading.
 - Disaster recovery security controls:
   - DB snapshots and manifest segments are encrypted with separate HKDF subkeys (`db-snapshot`, `manifest`) and bound to `FileMetadata` AAD + BLAKE3 plaintext hashes.
-  - `restore_vault_from_drive` requires `vault.keys.json` + valid passphrase or recovery key, verifies snapshot/object integrity before writing locally, and writes files atomically.
+- Audit, retention & publishing controls:
+  - `audit_log` entries are BLAKE3 hash-chained (`entry_hash = BLAKE3(prev_hash || canonical_json)`), verified via `verify_audit_chain`, and never editable or deletable from the UI.
+  - Legal hold (`set_legal_hold`) blocks permanent deletion and trash purge.
+  - Optional media publishing (`publish/`) is disabled by default (`DisabledPublishProvider`), contains no API secrets, and requires explicit confirmation that published media is unencrypted.
+- Hardening:
+  - Minimal Tauri capabilities (`core:default`, `opener:default`), strict CSP (`default-src 'self'`), no `unwrap()` in non-test Rust code, and `clippy -- -D warnings` clean.
 
 ## Security decisions to enforce in implementation
 
@@ -47,5 +52,6 @@ This document tracks implementation decisions from the project brief security mo
 ## Open items
 
 - Complete interactive testing with a real Google OAuth Desktop client and account.
-- Implement Phase 6–7 security features: audit hash-chain & tamper tests, retention/legal hold, and `cargo audit` CI check.
+- Run `cargo audit` in an online CI environment and sign Windows installers with an Authenticode certificate before distribution.
+- Have a Kenyan advocate review `docs/COMPLIANCE.md` and `docs/PRIVACY_NOTICE.md` prior to pilot rollout.
 - Add TanStack Query when installing frontend packages online if desired for query caching/invalidation.
