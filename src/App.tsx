@@ -749,14 +749,25 @@ function App() {
   ).sort();
 
   return (
-    <main className="mx-auto grid max-w-5xl gap-4 px-4 py-8">
-      <header className="space-y-1">
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+    <main className="dashboard-shell mx-auto grid max-w-6xl gap-6 px-5 py-7 sm:px-8 sm:py-10">
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1">
+        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-primary">Your private file workspace</p>
+        <h1 className="text-3xl font-semibold tracking-tight text-foreground">
           Vault Sync
         </h1>
         <p className="text-sm text-muted-foreground">
-          Offline-first encrypted sync
+          Encrypted file sync and recovery
         </p>
+        </div>
+        <div className="flex flex-wrap gap-2 text-xs font-medium">
+          <span className={`status-pill ${vaultUnlocked ? "status-good" : "status-neutral"}`}>
+            <span className="status-dot" />{vaultUnlocked ? "Vault unlocked" : "Vault locked"}
+          </span>
+          <span className={`status-pill ${authState === "authorized" ? "status-good" : "status-neutral"}`}>
+            <span className="status-dot" />{authState === "authorized" ? "Drive connected" : "Drive not connected"}
+          </span>
+        </div>
       </header>
 
       {backendError && (
