@@ -22,7 +22,7 @@ Rust modules live in `src-tauri/src/`:
 - `disk/` best-effort BitLocker protection check for the sync folder volume (Windows PowerShell/CIM; `unknown` elsewhere)
 - `drive/` Google Drive v3 integration (`DriveApi` trait, chunked resumable upload, folder discovery, download, changes, trash)
 - `paths/` Windows-safe path sanitization preserving extensions on reserved names, `\\?\` extended-length path helpers, sharing-violation retry detection
-- `sync/` watcher, BLAKE3 hashing, 9-row conflict decision matrix (`matrix.rs`), retry/backoff policy (`retry.rs`), single-flight sync runner with crash recovery and ciphertext quarantine (`engine.rs`), and best-effort plaintext cache removal
+- `sync/` watcher, BLAKE3 hashing, 9-row conflict decision matrix (`matrix.rs`), retry/backoff policy (`retry.rs`), single-flight sync runner with crash recovery, ciphertext quarantine, OS Recycle Bin integration via the `trash` crate with app-managed fallback, file-identity rename detection (`engine.rs`), and best-effort plaintext cache removal
 - `vault/` Drive layout (`data/`, `_meta/manifest/`, `_meta/db-snapshots/`, `_meta/audit/`), encrypted `VACUUM INTO` snapshots + retention, encrypted manifest segments (including soft-delete, legal-hold and retention state), audit segment backup/restore, index rebuild fallback, `verify_vault`, and `restore_vault_from_drive`
 - `audit/` keyed BLAKE3 v2 hash chain using the `audit` HKDF subkey, legacy v1 migration, chain verification/head, CSV/PDF export, and encrypted `_meta/audit/` segments
 - `retention/` soft-delete trash, version listing, configurable retention policy, permanent purge, expired-trash purge, version pruning, legal hold, and the scheduled maintenance runner

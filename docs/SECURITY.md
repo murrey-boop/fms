@@ -73,10 +73,17 @@ This document tracks implementation decisions from the project brief security mo
     (`Zeroizing<[u8; 32]>`) and is cleared on `lock`.
   - Conflicts preserve both versions
     (`name (conflict PCNAME YYYY-MM-DD).ext`).
-  - Remote deletes move local files through the `TrashHandler` into the
-    app-managed local staging folder (`.vault-trash`) so deleted files are
-    recoverable on disk; mass-delete guard pauses runs deleting `>20` files or
+  - Remote deletes move local files through the `TrashHandler` into the OS
+    Recycle Bin / Trash via the `trash` crate, with an app-managed local staging
+    folder (`.vault-trash`) as a deterministic fallback; undecryptable or
+    hash-mismatched ciphertext is quarantined only in app-managed storage, never
+    the OS Recycle Bin. Mass-delete guard pauses runs deleting `>20` files or
     `>30%` of tracked files.
+  - Local file identity is persisted (`volume_serial_number` + `file_index` on
+    Windows via `GetFileInformationByHandle`, `dev` + `ino` on Unix) so renames
+    are detected and preserve the tracked row, version history, and remote
+    mapping; the renamed content is uploaded and the old remote object trashed
+    only after the new upload succeeds. Ambiguous identities are ignored.
   - Interrupted uploads use idempotency `op_id` (`appProperties`) checked via
     `find_by_op_id` before re-uploading.
   - Windows path handling uses sanitized relative paths, extension-preserving
@@ -144,11 +151,10 @@ This document tracks implementation decisions from the project brief security mo
 - Complete interactive testing with a real Google OAuth Desktop client and
   account, including revoke/recover and clean-VM restore
   (`docs/LIVE_TEST_CHECKLIST.md`).
-- Verify Credential Manager, BitLocker detection, start-with-Windows,
-  single-instance focus, and `\\?\` long paths on a Windows VM.
+- Verify Recycle Bin deletion/restore, NTFS file-index rename detection
+  (including directory and case-only renames), Credential Manager, BitLocker
+  detection, start-with-Windows, single-instance focus, and `\\?\` long paths
+  on a Windows VM.
 - Sign Windows installers with an Authenticode certificate before distribution.
 - Have a Kenyan advocate review `docs/COMPLIANCE.md` and `docs/PRIVACY_NOTICE.md`
   prior to pilot rollout.
-- NTFS file-index rename detection is not implemented; renames are currently
-  handled as delete plus upload (with mass-delete guard protection). Track as a
-  future enhancement if required.

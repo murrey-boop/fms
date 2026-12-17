@@ -43,14 +43,18 @@ acceptance requires a Windows VM run (see `docs/LIVE_TEST_CHECKLIST.md`):
 - Start-with-Windows autostart enable/disable and single-instance focus
   behavior.
 - Unsigned MSI/NSIS installer build and installation.
-- Recycle Bin integration: deleted local copies currently move to the
-  app-managed `.vault-trash` staging folder through `TrashHandler`, not the
-  Windows Recycle Bin. Verify the staging behavior and recovery workflow on
-  Windows.
-- NTFS file-index rename detection is **not implemented**. Renames are
-  currently handled as a delete plus upload (protected by the mass-delete
-  guard), so renaming a file re-uploads it rather than preserving `op_id`
-  identity without transfer.
+- Recycle Bin integration: local deletes use the `trash` crate to move files to
+  the OS Recycle Bin (fallback to the app-managed `.vault-trash` staging folder
+  if the platform trash is unavailable). Verify placement and recovery in the
+  Windows Recycle Bin on the Windows VM; the fallback path is unit-tested on
+  Linux.
+- NTFS file-index rename detection uses `volume_serial_number` + `file_index`
+  (obtained via `GetFileInformationByHandle`) on Windows and `dev` + `ino` on
+  Unix. Renames preserve the tracked row, version history, and remote identity
+  mapping, then upload the renamed ciphertext and trash the old remote object
+  after the new upload succeeds. Verify renames (including directory renames,
+  case-only renames, and edit-plus-rename) on a real NTFS volume in the Windows
+  VM; cross-platform rename logic is integration-tested on Linux.
 
 ## `cargo audit` requires online advisory database
 

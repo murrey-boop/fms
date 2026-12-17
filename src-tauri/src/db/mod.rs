@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
 ",
         ),
         M::up("ALTER TABLE audit_log ADD COLUMN chain_version INTEGER NOT NULL DEFAULT 1;"),
+        M::up("ALTER TABLE files ADD COLUMN local_file_id TEXT;"),
     ])
 }
 
@@ -118,6 +119,7 @@ pub struct TrackedFile {
     pub rel_path: String,
     pub remote_id: Option<String>,
     pub object_uuid: Option<String>,
+    pub local_file_id: Option<String>,
     pub size: Option<i64>,
     pub mtime: Option<i64>,
     pub base_hash: Option<String>,
@@ -687,24 +689,25 @@ pub fn query_files(conn: &Connection) -> Result<Vec<FileRecord>, DbError> {
 
 pub fn list_tracked_files(conn: &Connection) -> Result<Vec<TrackedFile>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, rel_path, remote_id, object_uuid, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at, legal_hold FROM files ORDER BY rel_path ASC",
+        "SELECT id, rel_path, remote_id, object_uuid, local_file_id, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at, legal_hold FROM files ORDER BY rel_path ASC",
     )?;
     let rows = stmt.query_map([], |row| {
-        let version: i64 = row.get(9)?;
-        let legal_hold: i64 = row.get(12)?;
+        let version: i64 = row.get(10)?;
+        let legal_hold: i64 = row.get(13)?;
         Ok(TrackedFile {
             id: row.get(0)?,
             rel_path: row.get(1)?,
             remote_id: row.get(2)?,
             object_uuid: row.get(3)?,
-            size: row.get(4)?,
-            mtime: row.get(5)?,
-            base_hash: row.get(6)?,
-            remote_md5: row.get(7)?,
-            remote_rev: row.get(8)?,
+            local_file_id: row.get(4)?,
+            size: row.get(5)?,
+            mtime: row.get(6)?,
+            base_hash: row.get(7)?,
+            remote_md5: row.get(8)?,
+            remote_rev: row.get(9)?,
             version: version.max(0) as u64,
-            state: row.get(10)?,
-            deleted_at: row.get(11)?,
+            state: row.get(11)?,
+            deleted_at: row.get(12)?,
             legal_hold: legal_hold != 0,
         })
     })?;
@@ -766,6 +769,41 @@ pub fn upsert_tracked_file(
         |row| row.get(0),
     )?;
     Ok(id)
+}
+
+pub fn set_local_file_id(
+    conn: &Connection,
+    rel_path: &str,
+    local_file_id: Option<&str>,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE files SET local_file_id = ?1 WHERE rel_path = ?2",
+        rusqlite::params![local_file_id, rel_path],
+    )?;
+    Ok(())
+}
+
+/// Updates a tracked file's relative path in place, preserving its row id,
+/// version history, legal-hold flag, and remote mapping. The row is marked
+/// `dirty` so a rename that fails before its upload begins is retried on the
+/// next sync instead of silently becoming a no-op.
+pub fn rename_tracked_file(
+    conn: &Connection,
+    old_rel_path: &str,
+    new_rel_path: &str,
+    local_file_id: Option<&str>,
+    updated_at: i64,
+) -> Result<(), DbError> {
+    let changed = conn.execute(
+        "UPDATE files SET rel_path = ?1, local_file_id = ?2, state = 'dirty', updated_at = ?3 WHERE rel_path = ?4",
+        rusqlite::params![new_rel_path, local_file_id, updated_at, old_rel_path],
+    )?;
+    if changed == 0 {
+        return Err(DbError::Integrity(
+            "tracked file no longer exists for rename".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn delete_tracked_file(conn: &Connection, rel_path: &str) -> Result<(), DbError> {

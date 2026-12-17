@@ -68,9 +68,17 @@ impl Clock for SystemClock {
 
 pub trait TrashHandler: Send + Sync {
     fn trash_file(&self, path: &Path) -> Result<(), SyncError>;
+
+    /// Moves untrusted ciphertext into app-managed quarantine. Handlers that
+    /// delegate `trash_file` to the OS Recycle Bin must override this so
+    /// untrusted ciphertext never lands in the user's Recycle Bin.
+    fn quarantine_file(&self, path: &Path) -> Result<(), SyncError> {
+        self.trash_file(path)
+    }
 }
 
-/// Moves deleted files into a local `.vault-trash` staging directory (or OS trash when integrated).
+/// Moves deleted files into an app-managed `.vault-trash` staging directory.
+/// Used as the deterministic fallback when the OS recycle bin is unavailable.
 pub struct LocalVaultTrash {
     trash_root: std::path::PathBuf,
 }
@@ -98,6 +106,43 @@ impl TrashHandler for LocalVaultTrash {
             .join(format!("{}_{file_name}", uuid::Uuid::new_v4()));
         std::fs::rename(path, target)?;
         Ok(())
+    }
+}
+
+/// Moves deleted files to the operating system's Recycle Bin / Trash using the
+/// `trash` crate. If the platform trash integration is unavailable, falls back
+/// to the app-managed staging directory so deletion never silently fails.
+pub struct RecycleBinTrash {
+    fallback: LocalVaultTrash,
+    mover: fn(&Path) -> Result<(), String>,
+}
+
+fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|error| error.to_string())
+}
+
+impl RecycleBinTrash {
+    pub fn new(fallback_root: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            fallback: LocalVaultTrash::new(fallback_root),
+            mover: delete_to_recycle_bin,
+        }
+    }
+}
+
+impl TrashHandler for RecycleBinTrash {
+    fn trash_file(&self, path: &Path) -> Result<(), SyncError> {
+        if !path.exists() {
+            return Ok(());
+        }
+        match (self.mover)(path) {
+            Ok(()) => Ok(()),
+            Err(_) => self.fallback.trash_file(path),
+        }
+    }
+
+    fn quarantine_file(&self, path: &Path) -> Result<(), SyncError> {
+        self.fallback.trash_file(path)
     }
 }
 
@@ -230,7 +275,7 @@ pub fn start_watcher(path: &Path, tx: Sender<Event>) -> Result<RecommendedWatche
 mod tests {
     use super::{
         conflict_filename, hash_bytes, hash_file, is_ignored_filename,
-        securely_remove_plaintext_folder,
+        securely_remove_plaintext_folder, LocalVaultTrash, RecycleBinTrash, TrashHandler,
     };
 
     #[test]
@@ -281,6 +326,58 @@ mod tests {
         let expected = hash_bytes(b"evidence");
         let from_file = hash_file(&path).expect("file hash");
         assert_eq!(expected, from_file);
+    }
+
+    #[test]
+    fn recycle_bin_handler_uses_mover_and_falls_back_when_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let moved = dir.path().join("moved.txt");
+        std::fs::write(&moved, b"data").expect("write");
+        let handler = RecycleBinTrash {
+            fallback: LocalVaultTrash::new(dir.path().join("fallback")),
+            mover: |path| {
+                std::fs::rename(path, path.with_extension("recycled"))
+                    .map_err(|error| error.to_string())
+            },
+        };
+        handler.trash_file(&moved).expect("recycle");
+        assert!(!moved.exists());
+        assert!(moved.with_extension("recycled").exists());
+        assert!(!dir.path().join("fallback").exists());
+
+        let fallback_file = dir.path().join("fallback.txt");
+        std::fs::write(&fallback_file, b"data").expect("write");
+        let failing = RecycleBinTrash {
+            fallback: LocalVaultTrash::new(dir.path().join("fallback")),
+            mover: |_path| Err("trash unavailable".to_string()),
+        };
+        failing.trash_file(&fallback_file).expect("fallback");
+        assert!(!fallback_file.exists());
+        assert!(dir.path().join("fallback").is_dir());
+    }
+
+    #[test]
+    fn recycle_bin_handler_treats_missing_file_as_noop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handler = RecycleBinTrash::new(dir.path().join("fallback"));
+        handler
+            .trash_file(&dir.path().join("does-not-exist.txt"))
+            .expect("noop");
+        assert!(!dir.path().join("fallback").exists());
+    }
+
+    #[test]
+    fn recycle_bin_handler_quarantines_ciphertext_in_fallback_area() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let quarantined = dir.path().join("bad.vault");
+        std::fs::write(&quarantined, b"ciphertext").expect("write");
+        let handler = RecycleBinTrash {
+            fallback: LocalVaultTrash::new(dir.path().join("fallback")),
+            mover: |_path| Err("must not use recycle bin".to_string()),
+        };
+        handler.quarantine_file(&quarantined).expect("quarantine");
+        assert!(!quarantined.exists());
+        assert!(dir.path().join("fallback").is_dir());
     }
 
     #[test]

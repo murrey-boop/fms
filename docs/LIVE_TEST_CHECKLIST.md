@@ -116,6 +116,11 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
       sharing-violation retries behave as expected.
 - [ ] Confirm Credential Manager stores tokens/keys successfully (including
       after refresh-token rotation) and that secrets over ~2.5 KB are split.
-- [ ] Confirm local deletes move to the app-managed `.vault-trash` staging
-      folder and can be recovered; note that renames are currently treated as
-      delete plus upload (no NTFS file-index rename detection yet).
+- [ ] Confirm local deletes move to the Windows Recycle Bin and can be restored
+      from it; if the Recycle Bin is unavailable, confirm the app-managed
+      `.vault-trash` fallback retains the deleted copy.
+- [ ] Confirm NTFS file-index rename detection on a real NTFS volume: rename a
+      file while the app is closed, rename a folder, perform a case-only rename,
+      and edit-plus-rename. Each rename must keep one tracked row (same id and
+      version history), upload only the renamed content, trash the old remote
+      object, and not create a conflict copy or a delete/upload pair.

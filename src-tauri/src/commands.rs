@@ -304,7 +304,7 @@ pub async fn sync_now(
         .app_local_data_dir()
         .map(|d| d.join("trash"))
         .map_err(|error| error.to_string())?;
-    let trash = sync::LocalVaultTrash::new(trash_root);
+    let trash = sync::RecycleBinTrash::new(trash_root);
     let clock = sync::SystemClock;
     let pc_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
