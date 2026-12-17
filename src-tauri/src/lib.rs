@@ -3,6 +3,7 @@ pub mod auth;
 mod commands;
 pub mod crypto;
 pub mod db;
+pub mod disk;
 pub mod drive;
 pub mod paths;
 pub mod publish;
@@ -18,7 +19,18 @@ use tauri::{Manager, WindowEvent};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() -> Result<(), tauri::Error> {
     tauri::Builder::default()
+        // Single-instance must be registered first so a second launch focuses the
+        // existing window instead of racing on the SQLCipher database.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .manage(commands::PendingVault::default())
         .manage(commands::VaultSession::default())
         .manage(auth::AuthRuntime::default())
@@ -43,7 +55,9 @@ pub fn run() -> Result<(), tauri::Error> {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let sync_ctrl = handle.state::<sync::engine::SyncController>();
-                            sync_ctrl.request_shutdown_and_wait(Duration::from_secs(10)).await;
+                            sync_ctrl
+                                .request_shutdown_and_wait(Duration::from_secs(10))
+                                .await;
                             handle.exit(0);
                         });
                     }
@@ -65,6 +79,14 @@ pub fn run() -> Result<(), tauri::Error> {
                 tray = tray.icon(icon);
             }
             tray.build(app)?;
+            let scheduler_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+                loop {
+                    let _ = commands::run_scheduled_maintenance(&scheduler_app).await;
+                    tokio::time::sleep(MAINTENANCE_INTERVAL).await;
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -102,6 +124,11 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::export_audit,
             commands::get_retention_policy,
             commands::set_retention_policy,
+            commands::check_disk_encryption,
+            commands::default_sync_folder,
+            commands::get_autostart_enabled,
+            commands::set_autostart_enabled,
+            commands::kiosk_lock,
             commands::get_auth_state,
             commands::sign_in,
             commands::sign_out,

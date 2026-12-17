@@ -72,9 +72,7 @@ mod tests {
         std::fs::write(&photo, b"jpg").expect("write");
 
         let provider = DisabledPublishProvider;
-        let err = provider
-            .publish_media(&photo, true)
-            .expect_err("disabled");
+        let err = provider.publish_media(&photo, true).expect_err("disabled");
         assert!(matches!(err, PublishError::Disabled));
     }
 }

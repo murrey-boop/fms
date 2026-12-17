@@ -1,5 +1,6 @@
 //! Windows path sanitization and normalization module.
 
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const RESERVED_NAMES: [&str; 22] = [
@@ -13,6 +14,45 @@ pub enum PathError {
     EmptyPath,
     #[error("path contains unsafe segment")]
     UnsafeSegment,
+}
+
+/// Returns the extended-length (`\\?\`) form of an absolute Windows path so
+/// filesystem calls are not limited by the legacy 260-character `MAX_PATH`.
+/// Returns `None` for relative paths and already-prefixed paths.
+pub fn windows_extended_length_path(path: &str) -> Option<String> {
+    if path.starts_with(r"\\?\") || path.is_empty() {
+        return None;
+    }
+    if let Some(unc) = path.strip_prefix(r"\\") {
+        return Some(format!(r"\\?\UNC\{unc}"));
+    }
+    let bytes = path.as_bytes();
+    let is_drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_drive_absolute {
+        return Some(format!(r"\\?\{path}"));
+    }
+    None
+}
+
+/// Applies platform-specific absolute-path handling. On Windows this prefixes
+/// absolute paths with `\\?\`; other platforms are unchanged.
+pub fn platform_fs_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(extended) = path.to_str().and_then(windows_extended_length_path) {
+            return PathBuf::from(extended);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Windows can report a transient sharing violation (`PermissionDenied`) when
+/// an antivirus/indexer briefly holds a file. Callers may retry those.
+pub fn is_retryable_sharing_violation(kind: std::io::ErrorKind) -> bool {
+    cfg!(target_os = "windows") && kind == std::io::ErrorKind::PermissionDenied
 }
 
 pub fn sanitize_relative_path(input: &str) -> Result<String, PathError> {
@@ -76,7 +116,10 @@ fn reserve_name_guard(segment: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_relative_path, PathError};
+    use super::{
+        is_retryable_sharing_violation, sanitize_relative_path, windows_extended_length_path,
+        PathError,
+    };
 
     #[test]
     fn strips_forbidden_windows_characters() {
@@ -94,6 +137,27 @@ mod tests {
     fn rejects_dot_dot_segment() {
         let out = sanitize_relative_path("../secret.txt");
         assert_eq!(out, Err(PathError::UnsafeSegment));
+    }
+
+    #[test]
+    fn builds_extended_length_windows_paths() {
+        assert_eq!(
+            windows_extended_length_path(r"C:\Users\Murrey\Documents\VaultSync\long-file-name.txt")
+                .as_deref(),
+            Some(r"\\?\C:\Users\Murrey\Documents\VaultSync\long-file-name.txt")
+        );
+        assert_eq!(
+            windows_extended_length_path(r"\\server\share\vault").as_deref(),
+            Some(r"\\?\UNC\server\share\vault")
+        );
+        assert_eq!(windows_extended_length_path(r"\\?\C:\already"), None);
+        assert_eq!(windows_extended_length_path(r"relative\path"), None);
+    }
+
+    #[test]
+    fn sharing_violation_retry_is_windows_only() {
+        let retry = is_retryable_sharing_violation(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(retry, cfg!(target_os = "windows"));
     }
 
     #[test]

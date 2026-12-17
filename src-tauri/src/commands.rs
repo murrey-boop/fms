@@ -1,8 +1,9 @@
-use crate::{audit, auth, crypto, db, drive, retention, sync, vault};
+use crate::{audit, auth, crypto, db, disk, drive, retention, sync, vault};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
@@ -94,15 +95,14 @@ pub fn get_sync_status(
 }
 
 #[tauri::command]
-pub fn get_db_open_status(db_runtime: State<'_, db::DbRuntime>) -> Result<db::DbOpenStatus, String> {
+pub fn get_db_open_status(
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<db::DbOpenStatus, String> {
     db_runtime.status().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn retry_db_open(
-    app: AppHandle,
-    db_runtime: State<'_, db::DbRuntime>,
-) -> Result<(), String> {
+pub fn retry_db_open(app: AppHandle, db_runtime: State<'_, db::DbRuntime>) -> Result<(), String> {
     let path = db_path(&app)?;
     db_runtime
         .retry_open(&path, &db::CredentialManagerDbKeyStore)
@@ -113,6 +113,7 @@ pub fn retry_db_open(
 pub fn move_damaged_database_aside(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
 ) -> Result<String, String> {
     let path = db_path(&app)?;
     let moved_to = db_runtime
@@ -120,21 +121,32 @@ pub fn move_damaged_database_aside(
         .map_err(|error| error.to_string())?;
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
-    db_runtime
-        .with_conn(|conn| {
-            audit::append_audit_entry(
-                conn,
-                now,
-                &actor,
-                "database_recreated",
-                None,
-                "ok",
-                Some("Existing local database moved aside after user confirmation."),
-            )
-            .map_err(|error| db::DbError::Integrity(error.to_string()))?;
-            Ok(())
-        })
-        .map_err(|error| error.to_string())?;
+    // The vault may still be locked during recovery; audit the recreation when
+    // a master key is available to key the chain.
+    let optional_audit_key = session
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .and_then(|master_key| audit::audit_key_from_master(&master_key).ok());
+    if let Some(audit_key) = optional_audit_key {
+        db_runtime
+            .with_conn(|conn| {
+                audit::append_audit_entry(
+                    conn,
+                    &audit_key,
+                    now,
+                    &actor,
+                    "database_recreated",
+                    None,
+                    "ok",
+                    Some("Existing local database moved aside after user confirmation."),
+                )
+                .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+    }
     moved_to
         .file_name()
         .and_then(|name| name.to_str())
@@ -173,10 +185,6 @@ pub fn create_vault(
     passphrase: String,
 ) -> Result<CreateVaultResponse, String> {
     let passphrase = Zeroizing::new(passphrase);
-    if passphrase.is_empty() {
-        return Err("Passphrase cannot be empty.".to_string());
-    }
-
     let key_path = vault_keys_path(&app)?;
     let recovery_key_display = begin_vault_creation(&pending, &key_path, passphrase.as_str())?;
 
@@ -212,6 +220,11 @@ pub fn unlock(
         .lock()
         .map_err(|_| "Vault session lock is unavailable.".to_string())?;
     *guard = Some(mk);
+    drop(guard);
+    let maintenance_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = run_scheduled_maintenance(&maintenance_app).await;
+    });
     Ok(())
 }
 
@@ -334,9 +347,8 @@ pub async fn sync_now(
             delete_count,
             total_count,
         }) => {
-            let msg = format!(
-                "Mass-delete guard paused sync ({delete_count} of {total_count} files)."
-            );
+            let msg =
+                format!("Mass-delete guard paused sync ({delete_count} of {total_count} files).");
             let _ = app.emit("mass-delete-guard", msg.clone());
             Err(msg)
         }
@@ -517,6 +529,10 @@ pub async fn restore_vault(
         .lock()
         .map_err(|_| "Vault session lock is unavailable.".to_string())?;
     *guard = Some(mk);
+    drop(guard);
+    tauri::async_runtime::spawn(async move {
+        let _ = run_scheduled_maintenance(&app).await;
+    });
     Ok(report)
 }
 
@@ -524,14 +540,13 @@ pub async fn restore_vault(
 pub fn change_passphrase(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
     current_passphrase: String,
     new_passphrase: String,
 ) -> Result<(), String> {
     let current = Zeroizing::new(current_passphrase);
     let next = Zeroizing::new(new_passphrase);
-    if next.is_empty() {
-        return Err("New passphrase cannot be empty.".to_string());
-    }
+    crypto::validate_passphrase_strength(next.as_str()).map_err(|error| error.to_string())?;
     let key_path = vault_keys_path(&app)?;
     let keys = vault::read_vault_keys(&key_path).map_err(|error| error.to_string())?;
     let updated =
@@ -546,23 +561,27 @@ pub fn change_passphrase(
     tmp.as_file()
         .sync_all()
         .map_err(|error| error.to_string())?;
-    tmp.persist(&key_path).map_err(|error| error.error.to_string())?;
+    tmp.persist(&key_path)
+        .map_err(|error| error.error.to_string())?;
 
     if ensure_db_open(&app, &db_runtime).is_ok() {
         let now = sync::Clock::now_unix(&sync::SystemClock);
         let actor = audit::default_actor();
-        let _ = db_runtime.with_conn(|conn| {
-            let _ = audit::append_audit_entry(
-                conn,
-                now,
-                &actor,
-                "passphrase_changed",
-                None,
-                "ok",
-                None,
-            );
-            Ok(())
-        });
+        if let Ok(audit_key) = optional_audit_key(&session) {
+            let _ = db_runtime.with_conn(|conn| {
+                let _ = audit::append_audit_entry(
+                    conn,
+                    &audit_key,
+                    now,
+                    &actor,
+                    "passphrase_changed",
+                    None,
+                    "ok",
+                    None,
+                );
+                Ok(())
+            });
+        }
     }
     Ok(())
 }
@@ -571,14 +590,16 @@ pub fn change_passphrase(
 pub fn soft_delete(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
     rel_path: String,
 ) -> Result<(), String> {
     ensure_db_open(&app, &db_runtime)?;
+    let audit_key = require_audit_key(&session)?;
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
     db_runtime
         .with_conn(|conn| {
-            retention::soft_delete_file(conn, &rel_path, now, &actor)
+            retention::soft_delete_file(conn, &rel_path, now, &actor, &audit_key)
                 .map_err(|error| db::DbError::Integrity(error.to_string()))
         })
         .map_err(|error| error.to_string())
@@ -588,14 +609,16 @@ pub fn soft_delete(
 pub fn restore_from_trash(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
     rel_path: String,
 ) -> Result<(), String> {
     ensure_db_open(&app, &db_runtime)?;
+    let audit_key = require_audit_key(&session)?;
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
     db_runtime
         .with_conn(|conn| {
-            retention::restore_from_trash(conn, &rel_path, now, &actor)
+            retention::restore_from_trash(conn, &rel_path, now, &actor, &audit_key)
                 .map_err(|error| db::DbError::Integrity(error.to_string()))
         })
         .map_err(|error| error.to_string())
@@ -606,9 +629,11 @@ pub async fn purge(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
     auth_runtime: State<'_, auth::AuthRuntime>,
+    session: State<'_, VaultSession>,
     rel_path: Option<String>,
 ) -> Result<usize, String> {
     ensure_db_open(&app, &db_runtime)?;
+    let audit_key = require_audit_key(&session)?;
     let access_token = get_drive_access_token(&app, &auth_runtime).await?;
     let drive_client = drive::GoogleDriveClient::new(access_token);
     let now = sync::Clock::now_unix(&sync::SystemClock);
@@ -651,10 +676,14 @@ pub async fn purge(
             db_runtime
                 .with_conn(|conn| {
                     conn.execute("DELETE FROM sync_queue WHERE file_id = ?1", [remote_ids.0])?;
-                    conn.execute("DELETE FROM file_versions WHERE file_id = ?1", [remote_ids.0])?;
+                    conn.execute(
+                        "DELETE FROM file_versions WHERE file_id = ?1",
+                        [remote_ids.0],
+                    )?;
                     conn.execute("DELETE FROM files WHERE id = ?1", [remote_ids.0])?;
                     let _ = audit::append_audit_entry(
                         conn,
+                        &audit_key,
                         now,
                         &actor,
                         "delete_purged",
@@ -704,6 +733,7 @@ pub async fn purge(
                         conn.execute("DELETE FROM files WHERE id = ?1", [fid])?;
                         let _ = audit::append_audit_entry(
                             conn,
+                            &audit_key,
                             now,
                             &actor,
                             "delete_purged",
@@ -725,15 +755,17 @@ pub async fn purge(
 pub fn set_legal_hold(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
     path_prefix: String,
     hold: bool,
 ) -> Result<usize, String> {
     ensure_db_open(&app, &db_runtime)?;
+    let audit_key = require_audit_key(&session)?;
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
     db_runtime
         .with_conn(|conn| {
-            retention::set_legal_hold(conn, &path_prefix, hold, now, &actor)
+            retention::set_legal_hold(conn, &path_prefix, hold, now, &actor, &audit_key)
                 .map_err(|error| db::DbError::Integrity(error.to_string()))
         })
         .map_err(|error| error.to_string())
@@ -758,11 +790,13 @@ pub fn list_versions(
 pub fn verify_audit_chain(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
 ) -> Result<audit::AuditVerification, String> {
     ensure_db_open(&app, &db_runtime)?;
+    let audit_key = require_audit_key(&session)?;
     db_runtime
         .with_conn(|conn| {
-            audit::verify_audit_chain(conn)
+            audit::verify_audit_chain(conn, Some(&audit_key))
                 .map_err(|error| db::DbError::Integrity(error.to_string()))
         })
         .map_err(|error| error.to_string())
@@ -787,20 +821,22 @@ pub fn list_audit_log(
 pub fn export_audit(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
     format: String,
     output_path: String,
 ) -> Result<String, String> {
     ensure_db_open(&app, &db_runtime)?;
+    let audit_key = require_audit_key(&session)?;
     let target = PathBuf::from(output_path.trim());
     if target.as_os_str().is_empty() {
         return Err("Export path cannot be empty.".to_string());
     }
     let bytes = db_runtime
         .with_conn(|conn| match format.as_str() {
-            "csv" => audit::export_audit_csv(conn)
+            "csv" => audit::export_audit_csv(conn, Some(&audit_key))
                 .map(String::into_bytes)
                 .map_err(|error| db::DbError::Integrity(error.to_string())),
-            "pdf" => audit::export_audit_pdf(conn)
+            "pdf" => audit::export_audit_pdf(conn, Some(&audit_key))
                 .map_err(|error| db::DbError::Integrity(error.to_string())),
             _ => Err(db::DbError::Integrity(
                 "Format must be 'csv' or 'pdf'.".to_string(),
@@ -818,6 +854,7 @@ pub fn export_audit(
     let _ = db_runtime.with_conn(|conn| {
         let _ = audit::append_audit_entry(
             conn,
+            &audit_key,
             now,
             &actor,
             "export",
@@ -848,11 +885,13 @@ pub fn get_retention_policy(
 pub fn set_retention_policy(
     app: AppHandle,
     db_runtime: State<'_, db::DbRuntime>,
+    session: State<'_, VaultSession>,
     trash_days: i64,
     keep_versions: i64,
     keep_days: i64,
 ) -> Result<(), String> {
     ensure_db_open(&app, &db_runtime)?;
+    let audit_key = require_audit_key(&session)?;
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
     let policy = retention::RetentionPolicy {
@@ -863,10 +902,122 @@ pub fn set_retention_policy(
     };
     db_runtime
         .with_conn(|conn| {
-            retention::set_retention_policy(conn, &policy, now, &actor)
+            retention::set_retention_policy(conn, &policy, now, &actor, &audit_key)
                 .map_err(|error| db::DbError::Integrity(error.to_string()))
         })
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn check_disk_encryption(sync_dir: String) -> disk::DiskEncryptionReport {
+    disk::check_disk_encryption(Path::new(sync_dir.trim()))
+}
+
+#[tauri::command]
+pub fn default_sync_folder(app: AppHandle) -> Result<String, String> {
+    let base = app
+        .path()
+        .document_dir()
+        .or_else(|_| app.path().home_dir())
+        .map_err(|error| error.to_string())?;
+    Ok(base.join("VaultSync").to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if enabled {
+        app.autolaunch().enable().map_err(|error| error.to_string())
+    } else {
+        app.autolaunch()
+            .disable()
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Locks the vault for kiosk/shared-PC use: clears the in-memory master key,
+/// deletes OAuth tokens and the cached database key from the OS credential
+/// store, and optionally best-effort overwrites and removes the local plaintext
+/// sync folder.
+#[tauri::command]
+pub fn kiosk_lock(
+    db_runtime: State<'_, db::DbRuntime>,
+    auth_runtime: State<'_, auth::AuthRuntime>,
+    session: State<'_, VaultSession>,
+    remove_cache_path: Option<String>,
+) -> Result<(), String> {
+    {
+        let mut guard = session
+            .0
+            .lock()
+            .map_err(|_| "Vault session lock is unavailable.".to_string())?;
+        *guard = None;
+    }
+    auth::TokenStore::delete(&auth::CredentialManagerTokenStore)
+        .map_err(|error| error.to_string())?;
+    let current = auth_runtime.state().map_err(|error| error.to_string())?;
+    if current != auth::AuthState::SignedOut {
+        auth_runtime
+            .transition(auth::AuthState::SignedOut)
+            .map_err(|error| error.to_string())?;
+    }
+    db_runtime
+        .forget_key_and_close(&db::CredentialManagerDbKeyStore)
+        .map_err(|error| error.to_string())?;
+    if let Some(path) = remove_cache_path.filter(|value| !value.trim().is_empty()) {
+        sync::securely_remove_plaintext_folder(Path::new(path.trim()))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Runs one retention maintenance tick (expired trash purge + version pruning)
+/// for the background scheduler if the vault is unlocked and Drive is
+/// authorized. Returns quickly without error when prerequisites are not met.
+pub async fn run_scheduled_maintenance(app: &AppHandle) -> Result<(), String> {
+    let audit_key = {
+        let session = app.state::<VaultSession>();
+        let guard = session
+            .0
+            .lock()
+            .map_err(|_| "Vault session lock is unavailable.".to_string())?;
+        let Some(master_key) = guard.as_ref() else {
+            return Ok(());
+        };
+        audit::audit_key_from_master(master_key).map_err(|error| error.to_string())?
+    };
+    let db_runtime = app.state::<db::DbRuntime>();
+    let path = db_path(app)?;
+    if db_runtime
+        .status()
+        .map(|status| status.state != db::DbOpenState::Ready)
+        .unwrap_or(true)
+        && db_runtime
+            .open_if_needed(&path, &db::CredentialManagerDbKeyStore)
+            .is_err()
+    {
+        return Ok(());
+    }
+    let oauth = match auth::GoogleOAuthClient::from_environment() {
+        Ok(oauth) => oauth,
+        Err(_) => return Ok(()),
+    };
+    let access_token = match oauth.access_token(&auth::CredentialManagerTokenStore).await {
+        Ok(token) => token,
+        Err(_) => return Ok(()),
+    };
+    let drive_client = drive::GoogleDriveClient::new(access_token);
+    let now = sync::Clock::now_unix(&sync::SystemClock);
+    let actor = audit::default_actor();
+    let _ =
+        retention::run_maintenance_once(&db_runtime, &drive_client, now, &actor, &audit_key).await;
+    Ok(())
 }
 
 async fn get_drive_access_token(
@@ -967,6 +1118,21 @@ pub async fn create_drive_vault_folder(
     drive::create_vault_folder(&drive::GoogleDriveClient::new(access_token))
         .await
         .map_err(|error| error.to_string())
+}
+
+fn require_audit_key(session: &VaultSession) -> Result<Zeroizing<[u8; 32]>, String> {
+    let guard = session
+        .0
+        .lock()
+        .map_err(|_| "Vault session lock is unavailable.".to_string())?;
+    let master_key = guard
+        .as_ref()
+        .ok_or_else(|| "Vault is locked. Unlock it first.".to_string())?;
+    audit::audit_key_from_master(master_key).map_err(|error| error.to_string())
+}
+
+fn optional_audit_key(session: &VaultSession) -> Result<Zeroizing<[u8; 32]>, String> {
+    require_audit_key(session)
 }
 
 fn vault_keys_path(app: &AppHandle) -> Result<PathBuf, String> {

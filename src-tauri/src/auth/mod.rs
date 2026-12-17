@@ -22,6 +22,13 @@ const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const TOKEN_SERVICE: &str = "com.murrey.vault-sync.google";
 const TOKEN_ACCOUNT: &str = "oauth-tokens";
+const TOKEN_CHUNK_ACCOUNT_PREFIX: &str = "oauth-tokens-chunk-";
+const TOKEN_CHUNK_MANIFEST_PREFIX: &str = "vault-sync-chunks:";
+/// Windows Credential Manager stores credential blobs with a practical limit of
+/// roughly 2.5 KB. Keep individual secrets comfortably below that and split
+/// larger values across multiple entries.
+const TOKEN_CHUNK_SIZE: usize = 1800;
+const TOKEN_CHUNK_LIMIT: usize = 16;
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Error)]
@@ -126,20 +133,87 @@ pub struct CredentialManagerTokenStore;
 
 impl CredentialManagerTokenStore {
     fn entry() -> Result<keyring::Entry, AuthError> {
-        keyring::Entry::new(TOKEN_SERVICE, TOKEN_ACCOUNT)
+        Self::entry_for(TOKEN_ACCOUNT)
+    }
+
+    fn entry_for(account: &str) -> Result<keyring::Entry, AuthError> {
+        keyring::Entry::new(TOKEN_SERVICE, account)
             .map_err(|error| AuthError::TokenStorage(error.to_string()))
     }
+
+    fn delete_account(account: &str) -> Result<(), AuthError> {
+        match Self::entry_for(account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(AuthError::TokenStorage(error.to_string())),
+        }
+    }
+
+    fn delete_chunks() -> Result<(), AuthError> {
+        for index in 0..TOKEN_CHUNK_LIMIT {
+            Self::delete_account(&format!("{TOKEN_CHUNK_ACCOUNT_PREFIX}{index}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Splits a serialized token blob into Credential Manager-sized chunks without
+/// breaking UTF-8 character boundaries.
+fn chunk_secret(secret: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for character in secret.chars() {
+        if !current.is_empty() && current.len() + character.len_utf8() > TOKEN_CHUNK_SIZE {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push(character);
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn chunk_manifest(count: usize) -> String {
+    format!("{TOKEN_CHUNK_MANIFEST_PREFIX}{count}")
+}
+
+fn parse_chunk_manifest(value: &str) -> Option<usize> {
+    let count = value
+        .strip_prefix(TOKEN_CHUNK_MANIFEST_PREFIX)?
+        .parse::<usize>()
+        .ok()?;
+    (1..=TOKEN_CHUNK_LIMIT).contains(&count).then_some(count)
 }
 
 impl TokenStore for CredentialManagerTokenStore {
     fn load(&self) -> Result<Option<OAuthTokens>, AuthError> {
-        match Self::entry()?.get_password() {
-            Ok(serialized) => serde_json::from_str(&Zeroizing::new(serialized))
-                .map(Some)
-                .map_err(|_| AuthError::TokenStorage("stored token data is invalid".to_string())),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(AuthError::TokenStorage(error.to_string())),
-        }
+        let stored = match Self::entry()?.get_password() {
+            Ok(serialized) => Zeroizing::new(serialized),
+            Err(keyring::Error::NoEntry) => return Ok(None),
+            Err(error) => return Err(AuthError::TokenStorage(error.to_string())),
+        };
+        let serialized = match parse_chunk_manifest(&stored) {
+            None => stored,
+            Some(count) => {
+                let mut combined = Zeroizing::new(String::new());
+                for index in 0..count {
+                    let account = format!("{TOKEN_CHUNK_ACCOUNT_PREFIX}{index}");
+                    match Self::entry_for(&account)?.get_password() {
+                        Ok(part) => combined.push_str(&part),
+                        Err(keyring::Error::NoEntry) => {
+                            return Err(AuthError::TokenStorage(
+                                "stored token chunks are incomplete".to_string(),
+                            ))
+                        }
+                        Err(error) => return Err(AuthError::TokenStorage(error.to_string())),
+                    }
+                }
+                combined
+            }
+        };
+        serde_json::from_str(&serialized)
+            .map(Some)
+            .map_err(|_| AuthError::TokenStorage("stored token data is invalid".to_string()))
     }
 
     fn save(&self, tokens: &OAuthTokens) -> Result<(), AuthError> {
@@ -147,16 +221,33 @@ impl TokenStore for CredentialManagerTokenStore {
             serde_json::to_string(tokens)
                 .map_err(|_| AuthError::TokenStorage("could not serialize tokens".to_string()))?,
         );
+        Self::delete_chunks()?;
+        if serialized.len() <= TOKEN_CHUNK_SIZE {
+            return Self::entry()?
+                .set_password(&serialized)
+                .map_err(|error| AuthError::TokenStorage(error.to_string()));
+        }
+        let chunks = chunk_secret(&serialized);
+        if chunks.len() > TOKEN_CHUNK_LIMIT {
+            return Err(AuthError::TokenStorage(
+                "stored token data is too large for secure storage".to_string(),
+            ));
+        }
         Self::entry()?
-            .set_password(&serialized)
-            .map_err(|error| AuthError::TokenStorage(error.to_string()))
+            .set_password(&chunk_manifest(chunks.len()))
+            .map_err(|error| AuthError::TokenStorage(error.to_string()))?;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let account = format!("{TOKEN_CHUNK_ACCOUNT_PREFIX}{index}");
+            Self::entry_for(&account)?
+                .set_password(chunk)
+                .map_err(|error| AuthError::TokenStorage(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn delete(&self) -> Result<(), AuthError> {
-        match Self::entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(AuthError::TokenStorage(error.to_string())),
-        }
+        Self::delete_chunks()?;
+        Self::delete_account(TOKEN_ACCOUNT)
     }
 }
 
@@ -377,7 +468,8 @@ async fn read_callback(mut stream: TcpStream, expected_state: &str) -> CallbackO
             break;
         }
         if request_buf.len() >= 16_384 {
-            let _ = write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth request.").await;
+            let _ =
+                write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth request.").await;
             return CallbackOutcome::Error(AuthError::InvalidCallback);
         }
     }
@@ -385,7 +477,8 @@ async fn read_callback(mut stream: TcpStream, expected_state: &str) -> CallbackO
     let request_text = match std::str::from_utf8(&request_buf) {
         Ok(text) => text,
         Err(_) => {
-            let _ = write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth request.").await;
+            let _ =
+                write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth request.").await;
             return CallbackOutcome::Error(AuthError::InvalidCallback);
         }
     };
@@ -394,14 +487,16 @@ async fn read_callback(mut stream: TcpStream, expected_state: &str) -> CallbackO
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     if method != "GET" {
-        let _ = write_http_response(&mut stream, "405 Method Not Allowed", "Method not allowed.").await;
+        let _ =
+            write_http_response(&mut stream, "405 Method Not Allowed", "Method not allowed.").await;
         return CallbackOutcome::Error(AuthError::InvalidCallback);
     }
 
     let callback_url = match Url::parse(&format!("http://localhost{target}")) {
         Ok(url) => url,
         Err(_) => {
-            let _ = write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth callback.").await;
+            let _ = write_http_response(&mut stream, "400 Bad Request", "Invalid OAuth callback.")
+                .await;
             return CallbackOutcome::Error(AuthError::InvalidCallback);
         }
     };
@@ -422,7 +517,12 @@ async fn read_callback(mut stream: TcpStream, expected_state: &str) -> CallbackO
         }
     }
     if denied {
-        let _ = write_http_response(&mut stream, "403 Forbidden", "Google authorization was denied.").await;
+        let _ = write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "Google authorization was denied.",
+        )
+        .await;
         return CallbackOutcome::Error(AuthError::AuthorizationDenied);
     }
     if returned_state.as_deref() != Some(expected_state) {
@@ -430,7 +530,12 @@ async fn read_callback(mut stream: TcpStream, expected_state: &str) -> CallbackO
         return CallbackOutcome::Error(AuthError::InvalidCallback);
     }
     let Some(code) = code else {
-        let _ = write_http_response(&mut stream, "400 Bad Request", "Missing authorization code.").await;
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "Missing authorization code.",
+        )
+        .await;
         return CallbackOutcome::Error(AuthError::InvalidCallback);
     };
 
@@ -494,8 +599,10 @@ fn unix_time() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_callback, build_authorization_url, known_token_error_code, AuthError, AuthRuntime,
-        AuthState, GoogleOAuthClient, OAuthTokens, TokenStore, DRIVE_FILE_SCOPE,
+        accept_callback, build_authorization_url, chunk_manifest, chunk_secret,
+        known_token_error_code, parse_chunk_manifest, AuthError, AuthRuntime, AuthState,
+        GoogleOAuthClient, OAuthTokens, TokenStore, DRIVE_FILE_SCOPE, TOKEN_CHUNK_LIMIT,
+        TOKEN_CHUNK_SIZE,
     };
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -577,6 +684,40 @@ mod tests {
     }
 
     #[test]
+    fn token_secret_is_chunked_below_windows_credential_limit() {
+        let large = format!(
+            "{{\"access_token\":\"{}\"}}",
+            "x".repeat(TOKEN_CHUNK_SIZE * 2)
+        );
+        let chunks = chunk_secret(&large);
+        assert!(chunks.len() >= 3);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= TOKEN_CHUNK_SIZE));
+        assert_eq!(chunks.concat(), large);
+        assert_eq!(
+            parse_chunk_manifest(&chunk_manifest(chunks.len())),
+            Some(chunks.len())
+        );
+        assert_eq!(
+            parse_chunk_manifest(&chunk_manifest(TOKEN_CHUNK_LIMIT + 1)),
+            None
+        );
+        assert_eq!(parse_chunk_manifest("{\"access_token\":\"x\"}"), None);
+    }
+
+    #[test]
+    fn typical_serialized_tokens_fit_single_credential_blob() {
+        let tokens = OAuthTokens {
+            access_token: "a".repeat(256),
+            refresh_token: Some("r".repeat(128)),
+            expires_at: u64::MAX,
+            token_type: "Bearer".to_string(),
+            scope: DRIVE_FILE_SCOPE.to_string(),
+        };
+        let serialized = serde_json::to_string(&tokens).expect("serialize");
+        assert!(serialized.len() <= TOKEN_CHUNK_SIZE);
+    }
+
+    #[test]
     fn authorization_url_requests_only_drive_file_and_pkce_s256() {
         let verifier = URL_SAFE_NO_PAD.encode([7u8; 32]);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -650,7 +791,9 @@ mod tests {
                 .expect("send valid");
         });
 
-        let result = accept_callback(&listener, "expected").await.expect("accepted");
+        let result = accept_callback(&listener, "expected")
+            .await
+            .expect("accepted");
         client.await.expect("callback sender");
         assert_eq!(result.code, "ok-code");
     }

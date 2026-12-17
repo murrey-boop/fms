@@ -1,6 +1,7 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 type SyncStatus = {
   state: "idle" | "pending" | "unknown";
@@ -76,12 +77,19 @@ type AuditEntry = {
   event: string;
   object_ref: string | null;
   result: string;
+  chain_version?: number;
 };
 
 type AuditVerification = {
   valid: boolean;
   checked_entries: number;
   broken_at_id: number | null;
+  chain_head: string;
+};
+
+type DiskEncryptionReport = {
+  status: "protected" | "unprotected" | "unknown" | "not_applicable";
+  detail: string | null;
 };
 
 type RetentionPolicy = {
@@ -112,6 +120,7 @@ function App() {
   const [vaultExists, setVaultExists] = useState<boolean | null>(null);
   const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(false);
   const [passphrase, setPassphrase] = useState("");
+  const [passphraseConfirm, setPassphraseConfirm] = useState("");
   const [unlockPassphrase, setUnlockPassphrase] = useState("");
   const [recoveryKeyShown, setRecoveryKeyShown] = useState<string | null>(null);
   const [recoveryKeyConfirm, setRecoveryKeyConfirm] = useState("");
@@ -119,8 +128,9 @@ function App() {
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
 
-  const [localDir, setLocalDir] = useState("MyFiles");
+  const [localDir, setLocalDir] = useState("");
   const [secondaryBackupDir, setSecondaryBackupDir] = useState("");
+  const [diskEncryption, setDiskEncryption] = useState<DiskEncryptionReport | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [massDeletePrompt, setMassDeletePrompt] = useState<string | null>(null);
@@ -136,10 +146,11 @@ function App() {
 
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [auditVerification, setAuditVerification] = useState<AuditVerification | null>(null);
-  const [exportPath, setExportPath] = useState("audit-export.csv");
+  const [auditMessage, setAuditMessage] = useState<string | null>(null);
   const [holdPrefix, setHoldPrefix] = useState("");
   const [currentPassphrase, setCurrentPassphrase] = useState("");
   const [newPassphrase, setNewPassphrase] = useState("");
+  const [newPassphraseConfirm, setNewPassphraseConfirm] = useState("");
   const [policy, setPolicy] = useState<RetentionPolicy>({
     scope: "default",
     trash_days: 30,
@@ -148,7 +159,9 @@ function App() {
   });
   const [settingsMessage, setSettingsMessage] = useState<string | null>(null);
   const [kioskMode, setKioskMode] = useState(false);
-
+  const [kioskRemoveCache, setKioskRemoveCache] = useState(false);
+  const [startWithWindows, setStartWithWindows] = useState(false);
+  const lastActivityRef = useRef(Date.now());
   const [authState, setAuthState] = useState<AuthState>("signed_out");
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -244,8 +257,80 @@ function App() {
     };
   }, [loadInitialState]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<string>("default_sync_folder")
+      .then((path) => {
+        if (!cancelled) {
+          setLocalDir((current) => current || path);
+        }
+      })
+      .catch(() => {});
+    void invoke<boolean>("get_autostart_enabled")
+      .then((enabled) => {
+        if (!cancelled) setStartWithWindows(enabled);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const folder = localDir.trim();
+    if (!folder) {
+      setDiskEncryption(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void invoke<DiskEncryptionReport>("check_disk_encryption", {
+        syncDir: folder,
+      })
+        .then((report) => {
+          if (!cancelled) setDiskEncryption(report);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setDiskEncryption({ status: "unknown", detail: null });
+          }
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [localDir]);
+
+  useEffect(() => {
+    const touch = () => {
+      lastActivityRef.current = Date.now();
+    };
+    window.addEventListener("pointerdown", touch);
+    window.addEventListener("keydown", touch);
+    return () => {
+      window.removeEventListener("pointerdown", touch);
+      window.removeEventListener("keydown", touch);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!kioskMode || !vaultUnlocked) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivityRef.current > 10 * 60 * 1000 && !vaultBusy) {
+        lastActivityRef.current = Date.now();
+        void handleKioskLock(kioskRemoveCache);
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [kioskMode, vaultUnlocked, kioskRemoveCache, vaultBusy, localDir, authState]);
+
   async function handleCreateVault(event: FormEvent) {
     event.preventDefault();
+    if (passphrase !== passphraseConfirm) {
+      setVaultError("Passphrases do not match.");
+      return;
+    }
     setVaultBusy(true);
     setVaultError(null);
     setVaultMessage(null);
@@ -255,6 +340,7 @@ function App() {
       });
       setRecoveryKeyShown(response.recovery_key_display);
       setPassphrase("");
+      setPassphraseConfirm("");
     } catch (error) {
       setVaultError(String(error));
     } finally {
@@ -300,6 +386,10 @@ function App() {
   }
 
   async function handleLockVault() {
+    if (kioskMode) {
+      await handleKioskLock(kioskRemoveCache);
+      return;
+    }
     setVaultBusy(true);
     setVaultError(null);
     try {
@@ -392,6 +482,7 @@ function App() {
 
   async function handleVerifyAudit() {
     setBackendError(null);
+    setAuditMessage(null);
     try {
       const res = await invoke<AuditVerification>("verify_audit_chain");
       setAuditVerification(res);
@@ -402,13 +493,99 @@ function App() {
 
   async function handleExportAudit(format: "csv" | "pdf") {
     setBackendError(null);
+    setAuditMessage(null);
     try {
+      const outputPath = await save({
+        defaultPath: `vault-sync-audit.${format}`,
+        filters: [
+          {
+            name: format.toUpperCase(),
+            extensions: [format],
+          },
+        ],
+      });
+      if (!outputPath) return;
       const saved = await invoke<string>("export_audit", {
         format,
-        outputPath: exportPath,
+        outputPath,
       });
-      setSettingsMessage(`Audit log exported to ${saved}`);
+      setAuditMessage(`Audit log exported to ${saved}`);
       await loadInitialState();
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function chooseLocalFolder() {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: localDir || undefined,
+        title: "Choose local sync folder",
+      });
+      if (typeof selected === "string") {
+        setLocalDir(selected);
+      }
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function chooseSecondaryFolder() {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: secondaryBackupDir || undefined,
+        title: "Choose second backup location",
+      });
+      if (typeof selected === "string") {
+        setSecondaryBackupDir(selected);
+      }
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function handleKioskLock(removeCache: boolean) {
+    setVaultBusy(true);
+    setBackendError(null);
+    try {
+      if (vaultUnlocked && authState === "authorized" && localDir.trim()) {
+        try {
+          await invoke("sync_now", { localDir, allowMassDelete: false });
+        } catch {
+          // Best-effort flush before locking; continue clearing credentials.
+        }
+      }
+      await invoke("kiosk_lock", {
+        removeCachePath: removeCache && localDir.trim() ? localDir.trim() : null,
+      });
+      setVaultUnlocked(false);
+      setAuthState("signed_out");
+      setVaultMessage(
+        "Kiosk lock complete: vault locked, cached keys and tokens removed."
+      );
+      await loadInitialState();
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function toggleAutostart(enabled: boolean) {
+    setBackendError(null);
+    setSettingsMessage(null);
+    try {
+      await invoke("set_autostart_enabled", { enabled });
+      setStartWithWindows(enabled);
+      setSettingsMessage(
+        enabled
+          ? "Vault Sync will start automatically at sign-in."
+          : "Vault Sync will no longer start automatically."
+      );
     } catch (error) {
       setBackendError(String(error));
     }
@@ -435,6 +612,10 @@ function App() {
     event.preventDefault();
     setBackendError(null);
     setSettingsMessage(null);
+    if (newPassphrase !== newPassphraseConfirm) {
+      setBackendError("New passphrases do not match.");
+      return;
+    }
     try {
       await invoke("change_passphrase", {
         currentPassphrase,
@@ -442,6 +623,7 @@ function App() {
       });
       setCurrentPassphrase("");
       setNewPassphrase("");
+      setNewPassphraseConfirm("");
       setSettingsMessage("Passphrase updated (master key re-wrapped).");
     } catch (error) {
       setBackendError(String(error));
@@ -522,6 +704,10 @@ function App() {
   }
 
   async function signOut() {
+    if (kioskMode) {
+      await handleKioskLock(kioskRemoveCache);
+      return;
+    }
     setAuthBusy(true);
     setAuthError(null);
     setDriveMessage(null);
@@ -548,6 +734,19 @@ function App() {
       setAuthBusy(false);
     }
   }
+
+  const holdFolders = Array.from(
+    new Set(
+      files.flatMap((file) => {
+        const parts = file.rel_path.split("/");
+        const folders: string[] = [];
+        for (let index = 1; index < parts.length; index += 1) {
+          folders.push(parts.slice(0, index).join("/"));
+        }
+        return folders;
+      })
+    )
+  ).sort();
 
   return (
     <main className="mx-auto grid max-w-5xl gap-4 px-4 py-8">
@@ -650,26 +849,56 @@ function App() {
         </p>
         <div className="flex flex-wrap items-end gap-2">
           <div className="min-w-56 flex-1 space-y-1">
-            <label className="block text-sm font-medium" htmlFor="local-sync-dir">
-              Local sync folder
-            </label>
-            <input
-              className={inputClass}
-              id="local-sync-dir"
-              onChange={(e) => setLocalDir(e.target.value)}
-              type="text"
-              value={localDir}
-            />
+            <span className="block text-sm font-medium">Local sync folder</span>
+            <p className="break-all rounded-lg border border-border bg-muted px-3 py-2 text-sm text-foreground">
+              {localDir || "Choose a folder…"}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Defaults to an absolute folder under Documents (VaultSync). The
+              local sync folder stores plaintext working copies.
+            </p>
           </div>
           <button
+            className={buttonBase}
+            onClick={() => void chooseLocalFolder()}
+            type="button"
+          >
+            Choose folder
+          </button>
+          <button
             className={buttonPrimary}
-            disabled={syncBusy || !vaultUnlocked || authState !== "authorized"}
+            disabled={
+              syncBusy ||
+              !vaultUnlocked ||
+              authState !== "authorized" ||
+              !localDir.trim()
+            }
             onClick={() => void handleSyncNow(false)}
             type="button"
           >
             {syncBusy ? "Syncing…" : "Sync now"}
           </button>
         </div>
+        {diskEncryption && (
+          <p
+            className={
+              diskEncryption.status === "unprotected"
+                ? "text-sm text-destructive"
+                : "text-sm text-muted-foreground"
+            }
+            role={diskEncryption.status === "unprotected" ? "alert" : "status"}
+          >
+            {diskEncryption.status === "protected" &&
+              "Disk encryption: BitLocker protection is on for the sync folder volume."}
+            {diskEncryption.status === "unprotected" &&
+              "Warning: BitLocker protection appears to be off for the sync folder volume. The local sync folder is plaintext on disk; enable BitLocker or OS disk encryption to protect it at rest."}
+            {diskEncryption.status === "unknown" &&
+              "Disk encryption: could not determine whether the sync folder volume is protected. The local sync folder is plaintext on disk."}
+            {diskEncryption.status === "not_applicable" &&
+              "Disk encryption: not applicable on this system. The local sync folder is plaintext on disk."}
+            {diskEncryption.detail ? ` ${diskEncryption.detail}` : ""}
+          </p>
+        )}
         <div className="flex flex-wrap gap-2">
           <button
             className={buttonBase}
@@ -697,17 +926,30 @@ function App() {
           </button>
         </div>
         <div className="space-y-1">
-          <label className="block text-sm font-medium" htmlFor="secondary-backup-dir">
-            Optional second backup location (e.g., USB drive)
-          </label>
-          <input
-            className={inputClass}
-            id="secondary-backup-dir"
-            onChange={(e) => setSecondaryBackupDir(e.target.value)}
-            placeholder="/mnt/usb/VaultSyncBackups"
-            type="text"
-            value={secondaryBackupDir}
-          />
+          <span className="block text-sm font-medium">
+            Optional second backup location (e.g., removable drive)
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="min-w-56 flex-1 break-all rounded-lg border border-border bg-muted px-3 py-2 text-sm text-foreground">
+              {secondaryBackupDir || "Not selected (backups stay in Google Drive and local app data)"}
+            </p>
+            <button
+              className={buttonBase}
+              onClick={() => void chooseSecondaryFolder()}
+              type="button"
+            >
+              Choose location
+            </button>
+            {secondaryBackupDir && (
+              <button
+                className={buttonBase}
+                onClick={() => setSecondaryBackupDir("")}
+                type="button"
+              >
+                Clear
+              </button>
+            )}
+          </div>
         </div>
         {backupMessage && (
           <p className="text-sm text-foreground" role="status">
@@ -864,7 +1106,10 @@ function App() {
         ) : (
           <form className="space-y-3" onSubmit={handleCreateVault}>
             <p className="text-sm text-muted-foreground">
-              Create your encrypted vault with a strong passphrase.
+              Create your encrypted vault with a strong passphrase (at least 12
+              characters, zxcvbn strength score 3 or higher). The encrypted key
+              file is stored in Google Drive, so a weak passphrase can be
+              attacked offline.
             </p>
             <div className="space-y-1">
               <label className="block text-sm font-medium" htmlFor="vault-passphrase">
@@ -873,10 +1118,28 @@ function App() {
               <input
                 className={inputClass}
                 id="vault-passphrase"
+                minLength={12}
                 onChange={(e) => setPassphrase(e.target.value)}
                 required
                 type="password"
                 value={passphrase}
+              />
+            </div>
+            <div className="space-y-1">
+              <label
+                className="block text-sm font-medium"
+                htmlFor="vault-passphrase-confirm"
+              >
+                Confirm passphrase
+              </label>
+              <input
+                className={inputClass}
+                id="vault-passphrase-confirm"
+                minLength={12}
+                onChange={(e) => setPassphraseConfirm(e.target.value)}
+                required
+                type="password"
+                value={passphraseConfirm}
               />
             </div>
             <button className={buttonPrimary} disabled={vaultBusy} type="submit">
@@ -1008,22 +1271,15 @@ function App() {
 
       <section className="space-y-3 rounded-lg border border-border bg-card p-4">
         <h2 className="text-lg font-medium text-card-foreground">Audit log &amp; verification</h2>
+        <p className="text-xs text-muted-foreground">
+          The audit log is tamper-evident, not tamper-proof. It records only what
+          Vault Sync observes and cannot see files opened or changed outside the app.
+          The hash chain is keyed with the vault audit key.
+        </p>
         <div className="flex flex-wrap items-end gap-2">
           <button className={buttonBase} onClick={handleVerifyAudit} type="button">
             Verify chain
           </button>
-          <div className="min-w-48 flex-1 space-y-1">
-            <label className="block text-sm font-medium" htmlFor="audit-export-path">
-              Export file path
-            </label>
-            <input
-              className={inputClass}
-              id="audit-export-path"
-              onChange={(e) => setExportPath(e.target.value)}
-              type="text"
-              value={exportPath}
-            />
-          </div>
           <button
             className={buttonBase}
             onClick={() => void handleExportAudit("csv")}
@@ -1040,10 +1296,20 @@ function App() {
           </button>
         </div>
         {auditVerification && (
+          <div className="space-y-1" role="status">
+            <p className="text-sm text-foreground">
+              Audit chain: <strong>{auditVerification.valid ? "VALID" : "TAMPERED"}</strong> (
+              {auditVerification.checked_entries} entries checked
+              {auditVerification.broken_at_id ? `, broken at #${auditVerification.broken_at_id}` : ""})
+            </p>
+            <p className="break-all text-xs text-muted-foreground">
+              Chain head: <code>{auditVerification.chain_head}</code>
+            </p>
+          </div>
+        )}
+        {auditMessage && (
           <p className="text-sm text-foreground" role="status">
-            Audit chain: <strong>{auditVerification.valid ? "VALID" : "TAMPERED"}</strong> (
-            {auditVerification.checked_entries} entries checked
-            {auditVerification.broken_at_id ? `, broken at #${auditVerification.broken_at_id}` : ""})
+            {auditMessage}
           </p>
         )}
         <ul className="max-h-40 space-y-1 overflow-y-auto text-xs text-muted-foreground">
@@ -1068,19 +1334,25 @@ function App() {
         <div className="flex flex-wrap items-end gap-2">
           <div className="min-w-56 flex-1 space-y-1">
             <label className="block text-sm font-medium" htmlFor="legal-hold-prefix">
-              Matter / folder path for legal hold
+              Matter / folder path for legal hold (from vault tree)
             </label>
-            <input
+            <select
               className={inputClass}
               id="legal-hold-prefix"
               onChange={(e) => setHoldPrefix(e.target.value)}
-              placeholder="clients/acme"
-              type="text"
               value={holdPrefix}
-            />
+            >
+              <option value="">Select a folder…</option>
+              {holdFolders.map((folder) => (
+                <option key={folder} value={folder}>
+                  {folder}
+                </option>
+              ))}
+            </select>
           </div>
           <button
             className={buttonBase}
+            disabled={!holdPrefix}
             onClick={() => void handleLegalHold(true)}
             type="button"
           >
@@ -1088,6 +1360,7 @@ function App() {
           </button>
           <button
             className={buttonBase}
+            disabled={!holdPrefix}
             onClick={() => void handleLegalHold(false)}
             type="button"
           >
@@ -1140,7 +1413,7 @@ function App() {
         </form>
 
         {vaultExists && (
-          <form className="grid gap-2 sm:grid-cols-3" onSubmit={handleChangePassphrase}>
+          <form className="grid gap-2 sm:grid-cols-2" onSubmit={handleChangePassphrase}>
             <input
               className={inputClass}
               onChange={(e) => setCurrentPassphrase(e.target.value)}
@@ -1151,26 +1424,77 @@ function App() {
             />
             <input
               className={inputClass}
+              minLength={12}
               onChange={(e) => setNewPassphrase(e.target.value)}
-              placeholder="New passphrase"
+              placeholder="New strong passphrase (12+ chars)"
               required
               type="password"
               value={newPassphrase}
             />
+            <input
+              className={inputClass}
+              minLength={12}
+              onChange={(e) => setNewPassphraseConfirm(e.target.value)}
+              placeholder="Confirm new passphrase"
+              required
+              type="password"
+              value={newPassphraseConfirm}
+            />
             <button className={buttonBase} type="submit">
               Change passphrase
             </button>
+            <p className="text-xs text-muted-foreground sm:col-span-2">
+              The new passphrase must be at least 12 characters and score 3 or
+              higher in zxcvbn. The encrypted key file is stored in Google Drive,
+              so a weak passphrase can be attacked offline.
+            </p>
           </form>
         )}
 
-        <label className="flex items-center gap-2 text-sm text-foreground">
-          <input
-            checked={kioskMode}
-            onChange={(e) => setKioskMode(e.target.checked)}
-            type="checkbox"
-          />
-          <span>Kiosk / shared-PC mode (sign out and lock after use)</span>
-        </label>
+        <div className="space-y-2 rounded-lg border border-border p-3">
+          <label className="flex items-center gap-2 text-sm text-foreground">
+            <input
+              checked={startWithWindows}
+              onChange={(e) => void toggleAutostart(e.target.checked)}
+              type="checkbox"
+            />
+            <span>Start automatically at sign-in (Windows)</span>
+          </label>
+          <label className="flex items-center gap-2 text-sm text-foreground">
+            <input
+              checked={kioskMode}
+              onChange={(e) => setKioskMode(e.target.checked)}
+              type="checkbox"
+            />
+            <span>Kiosk / shared-PC mode (flush sync, sign out and lock after use)</span>
+          </label>
+          {kioskMode && (
+            <div className="space-y-2 pl-6">
+              <label className="flex items-center gap-2 text-sm text-foreground">
+                <input
+                  checked={kioskRemoveCache}
+                  onChange={(e) => setKioskRemoveCache(e.target.checked)}
+                  type="checkbox"
+                />
+                <span>Also overwrite and remove the local plaintext sync cache when locking</span>
+              </label>
+              <p className="text-xs text-muted-foreground">
+                Kiosk lock clears the in-memory master key and removes OAuth
+                tokens and the cached database key from the OS credential store.
+                Sign in and restore from Drive again afterward. Plaintext cache
+                removal is best-effort on SSDs.
+              </p>
+              <button
+                className={buttonBase}
+                disabled={vaultBusy}
+                onClick={() => void handleKioskLock(kioskRemoveCache)}
+                type="button"
+              >
+                Lock for kiosk use now
+              </button>
+            </div>
+          )}
+        </div>
 
         {settingsMessage && (
           <p className="text-sm text-foreground" role="status">

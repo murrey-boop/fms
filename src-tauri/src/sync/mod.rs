@@ -141,6 +141,78 @@ fn conflict_leaf(file: &str, host: &str, date_yyyy_mm_dd: &str) -> String {
     }
 }
 
+/// Best-effort removal of a local plaintext cache folder. Each regular file is
+/// overwritten with zeroes and fsynced before deletion; symlinks are unlinked
+/// without following them. Returns the number of files/symlinks removed.
+pub fn securely_remove_plaintext_folder(root: &Path) -> Result<usize, SyncError> {
+    if !root.exists() {
+        return Ok(0);
+    }
+    let metadata = std::fs::symlink_metadata(root)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(SyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache path is not a directory",
+        )));
+    }
+    let canonical = std::fs::canonicalize(root)?;
+    if canonical.parent().is_none() || canonical.components().count() < 2 {
+        return Err(SyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to remove a filesystem root",
+        )));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home {
+        if let Ok(home_canonical) = std::fs::canonicalize(home) {
+            if canonical == home_canonical {
+                return Err(SyncError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to remove the home directory",
+                )));
+            }
+        }
+    }
+    let mut removed = 0usize;
+    remove_plaintext_tree(&canonical, &mut removed)?;
+    std::fs::remove_dir(&canonical)?;
+    Ok(removed)
+}
+
+fn remove_plaintext_tree(dir: &Path, removed: &mut usize) -> Result<(), SyncError> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            std::fs::remove_file(&path)?;
+            *removed += 1;
+        } else if metadata.is_dir() {
+            remove_plaintext_tree(&path, removed)?;
+            std::fs::remove_dir(&path)?;
+        } else {
+            let len = metadata.len();
+            if len > 0 {
+                if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let chunk = vec![0u8; 64 * 1024];
+                    let mut remaining = len;
+                    while remaining > 0 {
+                        let count = remaining.min(chunk.len() as u64) as usize;
+                        if std::io::Write::write_all(&mut file, &chunk[..count]).is_err() {
+                            break;
+                        }
+                        remaining -= count as u64;
+                    }
+                    let _ = file.sync_all();
+                }
+            }
+            std::fs::remove_file(&path)?;
+            *removed += 1;
+        }
+    }
+    Ok(())
+}
+
 pub fn start_watcher(path: &Path, tx: Sender<Event>) -> Result<RecommendedWatcher, SyncError> {
     let mut watcher = RecommendedWatcher::new(
         move |result| {
@@ -156,7 +228,35 @@ pub fn start_watcher(path: &Path, tx: Sender<Event>) -> Result<RecommendedWatche
 
 #[cfg(test)]
 mod tests {
-    use super::{conflict_filename, hash_bytes, hash_file, is_ignored_filename};
+    use super::{
+        conflict_filename, hash_bytes, hash_file, is_ignored_filename,
+        securely_remove_plaintext_folder,
+    };
+
+    #[test]
+    fn secure_cache_removal_overwrites_and_deletes_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("VaultSync");
+        std::fs::create_dir_all(root.join("nested")).expect("mkdir");
+        std::fs::write(root.join("a.txt"), b"plaintext-secret").expect("write a");
+        std::fs::write(root.join("nested/b.txt"), b"more-secret").expect("write b");
+
+        let removed = securely_remove_plaintext_folder(&root).expect("remove");
+        assert_eq!(removed, 2);
+        assert!(!root.exists());
+
+        // Removing an already-absent folder is a no-op.
+        assert_eq!(securely_remove_plaintext_folder(&root).expect("absent"), 0);
+    }
+
+    #[test]
+    fn secure_cache_removal_refuses_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"data").expect("write");
+        assert!(securely_remove_plaintext_folder(&file).is_err());
+        assert!(file.exists());
+    }
 
     #[test]
     fn hash_is_deterministic_for_same_input() {

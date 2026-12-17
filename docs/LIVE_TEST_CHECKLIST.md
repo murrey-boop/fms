@@ -1,0 +1,121 @@
+# Vault Sync — Live Test Checklist
+
+This is the manual acceptance script for a real Google account and a clean
+Windows VM. Run the automated suites first (`cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test`, `npm run build`).
+
+## 0. Google OAuth app setup
+
+- [ ] Create a Google Cloud project and an OAuth **Desktop app** client ID.
+- [ ] Configure the OAuth consent screen. For long-lived refresh tokens set the
+      app publishing status to **In production**. While the app is in
+      **Testing**, Google expires refresh tokens after 7 days.
+- [ ] Launch with the client ID (it is public configuration, not a secret):
+
+  ```bash
+  VAULT_SYNC_GOOGLE_CLIENT_ID="your-desktop-client-id" npm run tauri dev
+  ```
+
+## 1. First launch, vault creation, passphrase policy
+
+- [ ] Launch on a clean profile (no `vault.db`, `vault.keys.json`, keyring
+      entries).
+- [ ] Create a vault with a weak passphrase (`password123`) — rejected with a
+      strength/length message.
+- [ ] Confirm field mismatch is rejected in the UI.
+- [ ] Create a vault with a strong passphrase (12+ chars, score >= 3). Confirm
+      the recovery key is shown once and must be typed back.
+- [ ] Cancel/close and relaunch: no repeated `hmac check failed` spam in the
+      terminal; DB status is `Ready` on the second launch.
+
+## 2. Keyring and DB-open states
+
+- [ ] Delete the `com.murrey.vault-sync.db` / `sqlcipher-key` entry from the OS
+      credential store, relaunch: UI shows `key_missing` with Retry / Restore
+      from Drive / Move damaged database aside options; no database is
+      overwritten.
+- [ ] Confirm "Move damaged database aside and start fresh" preserves the old
+      file as `vault.db.damaged-<timestamp>` and creates a new DB.
+- [ ] On Linux with the keyring daemon stopped, launch: blocking
+      "secure storage unavailable" state; no temporary key is generated.
+- [ ] UI shows `N changes not yet backed up: unknown` when the DB is not ready.
+
+## 3. Google Drive sign-in and sync
+
+- [ ] Connect Google Drive; consent screen requests only `drive.file`.
+- [ ] Sign-in succeeds through the loopback PKCE callback; auth state becomes
+      `authorized`.
+- [ ] Create a `VaultSync` folder in Drive.
+- [ ] Pick the local sync folder with the native picker (defaults to an
+      absolute path under Documents).
+- [ ] Sync a few files; verify Drive contains only opaque `<uuid>.vault`
+      objects and `vault.keys.json` / encrypted meta segments — no plaintext
+      names or contents.
+- [ ] Modify a file and sync; verify the new version uploads and version history
+      retains the old one.
+
+## 4. Second machine / conflict handling
+
+- [ ] Sign in on a second Windows machine with the same Google account and a
+      fresh app data directory.
+- [ ] Restore from Drive using the passphrase (or recovery key); verify
+      byte-for-byte file contents.
+- [ ] Edit the same file on both machines and sync both. Verify a conflict copy
+      `name (conflict PCNAME YYYY-MM-DD).ext` is created and neither version is
+      lost.
+
+## 5. OAuth revoke and recovery
+
+- [ ] Revoke Vault Sync access in the Google account permissions page.
+- [ ] Trigger a sync: auth moves to `auth_required` and the UI prompts to
+      reconnect.
+- [ ] Sign in again; sync resumes without duplicating files.
+
+## 6. Disaster recovery on a clean Windows VM
+
+- [ ] Create a vault, upload files, create a backup snapshot, soft-delete one
+      file, place one folder under legal hold, and verify the audit chain.
+- [ ] Wipe the VM app data (DB, keys, keyring entries, sync folder).
+- [ ] Restore using the passphrase: verify files, trash state, legal-hold flags,
+      and audit chain validity.
+- [ ] Repeat restore with the recovery key.
+- [ ] Repeat with Drive DB snapshots removed (manifest fallback) and with
+      manifests removed (`data/*.vault` header rebuild fallback).
+
+## 7. Safety and onboarding hardening
+
+- [ ] On a non-BitLocker volume, the disk-encryption notice warns; on a
+      BitLocker-protected volume it reports protected; when detection cannot
+      determine, it says so without alarming.
+- [ ] Sign out / idle lock with Kiosk / shared-PC mode enabled: vault locks,
+      OAuth tokens and the cached DB key are removed from keyring, and the UI
+      offers to remove the local plaintext cache.
+- [ ] Enable "Start with Windows"; sign out and back in and confirm Vault Sync
+      launches automatically; disable it and confirm it no longer does.
+- [ ] Launch the app twice: the single-instance plugin focuses the existing
+      window instead of opening a second process.
+
+## 8. Audit, retention, legal hold
+
+- [ ] Verify the audit chain in the UI; confirm the chain-head hash is shown
+      and included in CSV/PDF exports.
+- [ ] Tamper with a row in the encrypted DB directly; verify the chain is
+      reported `TAMPERED`.
+- [ ] Leave the app running past the scheduler interval (or restart it):
+      expired trash is purged and old versions pruned on the timer and at
+      startup.
+- [ ] Confirm legal hold blocks both permanent deletion and version pruning for
+      held items.
+- [ ] Confirm the UI and `docs/SECURITY.md` state the audit log is
+      tamper-evident (not tamper-proof) and only records what the app observes.
+
+## 9. Windows packaging
+
+- [ ] Build the unsigned MSI/NSIS installer in CI and install on the VM.
+- [ ] Confirm reserved names (`CON.txt` etc.), long paths (`\\?\`), and
+      sharing-violation retries behave as expected.
+- [ ] Confirm Credential Manager stores tokens/keys successfully (including
+      after refresh-token rotation) and that secrets over ~2.5 KB are split.
+- [ ] Confirm local deletes move to the app-managed `.vault-trash` staging
+      folder and can be recovered; note that renames are currently treated as
+      delete plus upload (no NTFS file-index rename detection yet).

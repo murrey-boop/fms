@@ -73,7 +73,9 @@ pub fn is_mass_delete_triggered(delete_count: usize, total_tracked: usize) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{decide_sync_action, is_mass_delete_triggered, LocalChange, RemoteChange, SyncAction};
+    use super::{
+        decide_sync_action, is_mass_delete_triggered, LocalChange, RemoteChange, SyncAction,
+    };
 
     #[test]
     fn decision_matrix_covers_all_nine_rows() {

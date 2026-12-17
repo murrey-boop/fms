@@ -4,8 +4,12 @@ use crate::crypto::{self, FileMetadata};
 use crate::db::{self, DbRuntime, TrackedFile, UpsertTrackedFile};
 use crate::drive::{self, DriveApi, DriveObject};
 use crate::paths;
-use crate::sync::matrix::{decide_sync_action, is_mass_delete_triggered, LocalChange, RemoteChange, SyncAction};
-use crate::sync::{conflict_filename, hash_bytes, is_ignored_filename, Clock, SyncError, TrashHandler};
+use crate::sync::matrix::{
+    decide_sync_action, is_mass_delete_triggered, LocalChange, RemoteChange, SyncAction,
+};
+use crate::sync::{
+    conflict_filename, hash_bytes, is_ignored_filename, Clock, SyncError, TrashHandler,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -229,7 +233,9 @@ pub async fn run_sync_once<D: DriveApi>(
                 }
             }
             SyncAction::UpdateBaseOnly => {
-                if let (Some(local_entry), Some(remote_obj)) = (local, remote.and_then(|r| r.object)) {
+                if let (Some(local_entry), Some(remote_obj)) =
+                    (local, remote.and_then(|r| r.object))
+                {
                     let version = tracked.as_ref().map(|t| t.version).unwrap_or(1);
                     let object_uuid = tracked
                         .as_ref()
@@ -257,7 +263,9 @@ pub async fn run_sync_once<D: DriveApi>(
                 }
             }
             SyncAction::KeepBothConflict => {
-                if let (Some(local_entry), Some(remote_obj)) = (local, remote.and_then(|r| r.object)) {
+                if let (Some(local_entry), Some(remote_obj)) =
+                    (local, remote.and_then(|r| r.object))
+                {
                     let conflict_rel = conflict_filename(&rel_path, ctx.pc_name, &today);
                     let conflict_abs = ctx.local_root.join(&conflict_rel);
                     if let Some(parent) = conflict_abs.parent() {
@@ -354,13 +362,22 @@ pub async fn run_sync_once<D: DriveApi>(
     // Download newly discovered untracked remote objects.
     for remote_obj in untracked_remote {
         let ciphertext = drive.download(&remote_obj.id).await?;
-        let decrypted = crypto::decrypt_file(
+        let decrypted = match crypto::decrypt_file(
             ctx.file_wrap_key,
-            &crypto::EncryptedVaultFile { bytes: ciphertext },
-        )?;
+            &crypto::EncryptedVaultFile {
+                bytes: ciphertext.clone(),
+            },
+        ) {
+            Ok(decrypted) => decrypted,
+            Err(error) => {
+                quarantine_ciphertext(ctx, &ciphertext);
+                return Err(SyncError::Crypto(error));
+            }
+        };
         let safe_rel = paths::sanitize_relative_path(&decrypted.metadata.rel_path)?;
         let actual_hash = hash_bytes(&decrypted.plaintext);
         if actual_hash != decrypted.metadata.plaintext_hash {
+            quarantine_ciphertext(ctx, &ciphertext);
             return Err(SyncError::Crypto(crypto::CryptoError::Aead));
         }
         let target_path = ctx.local_root.join(&safe_rel);
@@ -412,11 +429,15 @@ async fn replay_pending_uploads<D: DriveApi>(
             continue;
         }
         let Some(file_id) = item.file_id else {
-            db.with_conn(|conn| db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None))?;
+            db.with_conn(|conn| {
+                db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None)
+            })?;
             continue;
         };
         let Some(file) = by_id.get(&file_id) else {
-            db.with_conn(|conn| db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None))?;
+            db.with_conn(|conn| {
+                db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None)
+            })?;
             continue;
         };
 
@@ -453,7 +474,9 @@ async fn replay_pending_uploads<D: DriveApi>(
 
         let local_path = local_root.join(&file.rel_path);
         if !local_path.exists() {
-            db.with_conn(|conn| db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None))?;
+            db.with_conn(|conn| {
+                db::set_queue_status(conn, item.id, "done", item.attempts, None, None, None)
+            })?;
             continue;
         }
         let bytes = std::fs::read(&local_path)?;
@@ -600,12 +623,21 @@ async fn download_remote_file<D: DriveApi>(
 ) -> Result<(), SyncError> {
     let now = ctx.clock.now_unix();
     let ciphertext = drive.download(&remote_obj.id).await?;
-    let decrypted = crypto::decrypt_file(
+    let decrypted = match crypto::decrypt_file(
         ctx.file_wrap_key,
-        &crypto::EncryptedVaultFile { bytes: ciphertext },
-    )?;
+        &crypto::EncryptedVaultFile {
+            bytes: ciphertext.clone(),
+        },
+    ) {
+        Ok(decrypted) => decrypted,
+        Err(error) => {
+            quarantine_ciphertext(ctx, &ciphertext);
+            return Err(SyncError::Crypto(error));
+        }
+    };
     let actual_hash = hash_bytes(&decrypted.plaintext);
     if actual_hash != decrypted.metadata.plaintext_hash {
+        quarantine_ciphertext(ctx, &ciphertext);
         return Err(SyncError::Crypto(crypto::CryptoError::Aead));
     }
     let target_path = ctx.local_root.join(rel_path);
@@ -633,6 +665,7 @@ async fn download_remote_file<D: DriveApi>(
 }
 
 fn write_atomic_file(target_path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
+    let target_path = paths::platform_fs_path(target_path);
     let parent = target_path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
     })?;
@@ -640,8 +673,35 @@ fn write_atomic_file(target_path: &Path, bytes: &[u8]) -> Result<(), SyncError> 
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(target_path).map_err(|e| SyncError::Io(e.error))?;
-    Ok(())
+    persist_with_sharing_retry(tmp, &target_path)
+}
+
+fn persist_with_sharing_retry(mut tmp: NamedTempFile, target_path: &Path) -> Result<(), SyncError> {
+    let mut attempts = 0u32;
+    loop {
+        match tmp.persist(target_path) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if attempts < 4 && paths::is_retryable_sharing_violation(error.error.kind()) =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(50 * u64::from(attempts)));
+                tmp = error.file;
+            }
+            Err(error) => return Err(SyncError::Io(error.error)),
+        }
+    }
+}
+
+/// Best-effort quarantine of ciphertext that failed decryption or hash
+/// verification. The bytes are moved outside the sync folder via the trash
+/// handler so nothing untrusted is written into the user's vault tree.
+fn quarantine_ciphertext(ctx: &SyncContext<'_>, ciphertext: &[u8]) {
+    let temp_path =
+        std::env::temp_dir().join(format!("vault-sync-quarantine-{}.vault", Uuid::new_v4()));
+    if std::fs::write(&temp_path, ciphertext).is_ok() && ctx.trash.trash_file(&temp_path).is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
 }
 
 fn classify_pair(
@@ -678,10 +738,10 @@ fn classify_pair(
             if change.removed_or_trashed {
                 RemoteChange::Deleted
             } else if let Some(obj) = &change.object {
-                let rev_same = tracked.remote_rev.is_some()
-                    && tracked.remote_rev == obj.head_revision_id;
-                let md5_same = tracked.remote_md5.is_some()
-                    && tracked.remote_md5 == obj.md5_checksum;
+                let rev_same =
+                    tracked.remote_rev.is_some() && tracked.remote_rev == obj.head_revision_id;
+                let md5_same =
+                    tracked.remote_md5.is_some() && tracked.remote_md5 == obj.md5_checksum;
                 if rev_same || md5_same {
                     RemoteChange::Unchanged
                 } else {
@@ -727,9 +787,7 @@ async fn fetch_remote_changes<D: DriveApi>(
             token = next;
         } else {
             if let Some(new_start) = page.new_start_page_token {
-                db.with_conn(|conn| {
-                    db::set_sync_state(conn, "changes_page_token", &new_start)
-                })?;
+                db.with_conn(|conn| db::set_sync_state(conn, "changes_page_token", &new_start))?;
             }
             break;
         }
@@ -800,9 +858,10 @@ mod tests {
     use crate::crypto::{self, FileMetadata};
     use crate::db::{self, DbKeyStore, DbRuntime, UpsertTrackedFile};
     use crate::drive::{ChangesPage, DriveApi, DriveChange, DriveError, DriveObject, NewDriveFile};
-    use crate::sync::{hash_bytes, Clock, LocalVaultTrash, SyncError};
+    use crate::sync::{hash_bytes, Clock, LocalVaultTrash, SyncError, TrashHandler};
     use async_trait::async_trait;
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::Mutex;
     use zeroize::Zeroizing;
 
@@ -813,6 +872,10 @@ mod tests {
         }
 
         fn store_key(&self, _key: &[u8; 32]) -> Result<(), db::DbError> {
+            Ok(())
+        }
+
+        fn delete_key(&self) -> Result<(), db::DbError> {
             Ok(())
         }
 
@@ -997,7 +1060,10 @@ mod tests {
         }
 
         async fn trash(&self, file_id: &str) -> Result<(), DriveError> {
-            self.trashed.lock().expect("trashed").push(file_id.to_string());
+            self.trashed
+                .lock()
+                .expect("trashed")
+                .push(file_id.to_string());
             Ok(())
         }
     }
@@ -1057,7 +1123,10 @@ mod tests {
         .await
         .expect("sync 2");
         assert_eq!(r2.downloaded, 1);
-        assert_eq!(std::fs::read(root.join("beta.txt")).expect("read beta"), b"remote-v1");
+        assert_eq!(
+            std::fs::read(root.join("beta.txt")).expect("read beta"),
+            b"remote-v1"
+        );
 
         // 3. Conflict: both alpha.txt local & remote changed differently
         let alpha_remote_id = db
@@ -1104,10 +1173,17 @@ mod tests {
         )
         .await
         .expect("sync 3");
-        assert_eq!(r3.conflicts, vec!["alpha (conflict OFFICE-PC 2026-12-12).txt"]);
-        assert_eq!(std::fs::read(root.join("alpha.txt")).expect("remote wins name"), b"remote-edit");
         assert_eq!(
-            std::fs::read(root.join("alpha (conflict OFFICE-PC 2026-12-12).txt")).expect("conflict copy"),
+            r3.conflicts,
+            vec!["alpha (conflict OFFICE-PC 2026-12-12).txt"]
+        );
+        assert_eq!(
+            std::fs::read(root.join("alpha.txt")).expect("remote wins name"),
+            b"remote-edit"
+        );
+        assert_eq!(
+            std::fs::read(root.join("alpha (conflict OFFICE-PC 2026-12-12).txt"))
+                .expect("conflict copy"),
             b"local-edit"
         );
 
@@ -1140,6 +1216,94 @@ mod tests {
         .expect("sync 4");
         assert_eq!(r4.trashed_local, 1);
         assert!(!root.join("beta.txt").exists());
+    }
+
+    #[derive(Default)]
+    struct RecordingTrash {
+        moved: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl TrashHandler for RecordingTrash {
+        fn trash_file(&self, path: &Path) -> Result<(), SyncError> {
+            if !path.exists() {
+                return Ok(());
+            }
+            let bytes = std::fs::read(path)?;
+            self.moved.lock().expect("moved").push(bytes);
+            std::fs::remove_file(path)?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_remote_ciphertext_is_quarantined_and_not_written() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = RecordingTrash::default();
+        let clock = FixedClock(4_000);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let obj = drive.push_encrypted_object(&key, "broken.pdf", b"important", "rev-broken");
+        {
+            let mut objects = drive.objects.lock().expect("objects");
+            let bytes = &mut objects.get_mut(&obj.id).expect("object").1;
+            bytes.truncate(bytes.len() / 2);
+        }
+
+        let result = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(SyncError::Crypto(_))));
+        assert!(!root.join("broken.pdf").exists());
+        assert_eq!(trash.moved.lock().expect("moved").len(), 1);
+        let tracked = db.with_conn(db::list_tracked_files).expect("tracked");
+        assert!(tracked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tampered_remote_ciphertext_is_quarantined_and_not_written() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = RecordingTrash::default();
+        let clock = FixedClock(4_100);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let obj = drive.push_encrypted_object(&key, "tampered.pdf", b"important", "rev-tamper");
+        {
+            let mut objects = drive.objects.lock().expect("objects");
+            let bytes = &mut objects.get_mut(&obj.id).expect("object").1;
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xFF;
+        }
+
+        let result = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(SyncError::Crypto(_))));
+        assert!(!root.join("tampered.pdf").exists());
+        assert_eq!(trash.moved.lock().expect("moved").len(), 1);
+        let tracked = db.with_conn(db::list_tracked_files).expect("tracked");
+        assert!(tracked.is_empty());
     }
 
     #[tokio::test]
@@ -1217,7 +1381,10 @@ mod tests {
             .into_iter()
             .find(|f| f.rel_path == "doc.pdf")
             .expect("doc tracked");
-        assert_eq!(tracked.remote_id.as_deref(), Some(uploaded_before_crash.id.as_str()));
+        assert_eq!(
+            tracked.remote_id.as_deref(),
+            Some(uploaded_before_crash.id.as_str())
+        );
         assert_eq!(tracked.state, "synced");
     }
 

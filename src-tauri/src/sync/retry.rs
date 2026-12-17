@@ -27,7 +27,8 @@ pub fn classify_http_status(
     if status == 400 || status == 404 {
         return RetryOutcome::DeadLetterPermanent;
     }
-    let retryable = status == 429 || (500..=599).contains(&status) || (status == 403 && is_rate_limit_403);
+    let retryable =
+        status == 429 || (500..=599).contains(&status) || (status == 403 && is_rate_limit_403);
     if !retryable || attempt >= MAX_ATTEMPTS {
         return RetryOutcome::DeadLetterPermanent;
     }

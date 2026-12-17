@@ -5,14 +5,14 @@ use crate::db::{self, DbKeyStore, DbRuntime, UpsertTrackedFile};
 use crate::drive::{self, DriveApi, DriveObject, NewDriveFile};
 use crate::paths;
 use crate::sync;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use zeroize::Zeroizing;
 
 pub const VAULT_KEYS_FILENAME: &str = "vault.keys.json";
@@ -61,12 +61,16 @@ pub struct ManifestEntry {
     pub size: Option<i64>,
     pub mtime: Option<i64>,
     pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub legal_hold: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManifestSegment {
     pub created_at: i64,
     pub entries: Vec<ManifestEntry>,
+    #[serde(default)]
+    pub retention_policy: Option<crate::retention::RetentionPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +148,10 @@ pub async fn upload_vault_keys<D: DriveApi>(
     }
     let payload = serde_json::to_vec_pretty(keys)?;
     let obj = drive
-        .upload_resumable(NewDriveFile::named_blob(VAULT_KEYS_FILENAME, root_id), payload)
+        .upload_resumable(
+            NewDriveFile::named_blob(VAULT_KEYS_FILENAME, root_id),
+            payload,
+        )
         .await?;
     Ok(obj)
 }
@@ -207,12 +214,18 @@ pub async fn create_backup_snapshot<D: DriveApi>(
             size: t.size,
             mtime: t.mtime,
             deleted_at: t.deleted_at,
+            legal_hold: t.legal_hold,
         })
         .collect();
     let manifest_entries = entries.len();
+    let retention_policy = db.with_conn(|conn| {
+        crate::retention::get_retention_policy(conn, "default")
+            .map_err(|error| db::DbError::Integrity(error.to_string()))
+    })?;
     let segment = ManifestSegment {
         created_at: now,
         entries,
+        retention_policy: Some(retention_policy),
     };
     let segment_bytes = serde_json::to_vec(&segment)?;
     let manifest_meta = FileMetadata {
@@ -222,6 +235,7 @@ pub async fn create_backup_snapshot<D: DriveApi>(
         plaintext_mtime: now,
         plaintext_hash: sync::hash_bytes(&segment_bytes),
     };
+
     let encrypted_manifest = crypto::encrypt_file(&manifest_key, &manifest_meta, &segment_bytes)?;
     let manifest_name = format!("manifest-{now}.vman");
     drive
@@ -230,6 +244,31 @@ pub async fn create_backup_snapshot<D: DriveApi>(
             encrypted_manifest.bytes,
         )
         .await?;
+
+    // 3. Upload a keyed, encrypted audit-chain segment so the audit log can be
+    // restored even when the DB snapshot and manifest are unavailable.
+    let audit_entries = db.with_conn(|conn| {
+        crate::audit::list_audit_entries_ascending(conn)
+            .map_err(|error| db::DbError::Integrity(error.to_string()))
+    })?;
+    if !audit_entries.is_empty() {
+        let audit_key = crypto::derive_subkey(master_key, b"audit")?;
+        let audit_payload = serde_json::to_vec(&audit_entries)?;
+        let audit_meta = FileMetadata {
+            rel_path: format!("_meta/audit/audit-{now}.json"),
+            original_name: format!("audit-{now}.json"),
+            size: audit_payload.len() as u64,
+            plaintext_mtime: now,
+            plaintext_hash: sync::hash_bytes(&audit_payload),
+        };
+        let encrypted_audit = crypto::encrypt_file(&audit_key, &audit_meta, &audit_payload)?;
+        drive
+            .upload_resumable(
+                NewDriveFile::named_blob(format!("audit-{now}.vaud"), &layout.audit_id),
+                encrypted_audit.bytes,
+            )
+            .await?;
+    }
 
     Ok(BackupReport {
         snapshot_name,
@@ -311,13 +350,16 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
     let meta_folder = root_children
         .iter()
         .find(|obj| obj.name == "_meta" && !obj.trashed);
+    let meta_children = match meta_folder {
+        Some(meta) => Some(drive.list_children(&meta.id).await?),
+        None => None,
+    };
 
     let mut strategy = "index_rebuild";
     let mut restored_entries = 0usize;
 
     // 1. Try restoring from the newest valid encrypted DB snapshot.
-    if let Some(meta) = meta_folder {
-        let meta_children = drive.list_children(&meta.id).await?;
+    if let Some(meta_children) = meta_children.as_ref() {
         if let Some(snaps_folder) = meta_children
             .iter()
             .find(|obj| obj.name == "db-snapshots" && !obj.trashed)
@@ -365,7 +407,9 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
                             &manifest_key,
                             &EncryptedVaultFile { bytes: enc_bytes },
                         ) {
-                            if let Ok(segment) = serde_json::from_slice::<ManifestSegment>(&dec.plaintext) {
+                            if let Ok(segment) =
+                                serde_json::from_slice::<ManifestSegment>(&dec.plaintext)
+                            {
                                 let conn = db::open_or_create(db_path, &db_key)?;
                                 for entry in &segment.entries {
                                     db::upsert_tracked_file(
@@ -389,6 +433,31 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
                                             updated_at: segment.created_at,
                                         },
                                     )?;
+                                    conn.execute(
+                                        "UPDATE files SET legal_hold = ?1 WHERE rel_path = ?2",
+                                        rusqlite::params![
+                                            if entry.legal_hold { 1 } else { 0 },
+                                            &entry.rel_path
+                                        ],
+                                    )
+                                    .map_err(db::DbError::from)?;
+                                }
+                                if let Some(policy) = segment.retention_policy.as_ref() {
+                                    conn.execute(
+                                        "INSERT INTO retention_policy (scope, trash_days, keep_versions, keep_days)
+                                         VALUES (?1, ?2, ?3, ?4)
+                                         ON CONFLICT(scope) DO UPDATE SET
+                                           trash_days = excluded.trash_days,
+                                           keep_versions = excluded.keep_versions,
+                                           keep_days = excluded.keep_days",
+                                        rusqlite::params![
+                                            &policy.scope,
+                                            policy.trash_days,
+                                            policy.keep_versions,
+                                            policy.keep_days
+                                        ],
+                                    )
+                                    .map_err(db::DbError::from)?;
                                 }
                                 restored_entries = segment.entries.len();
                                 strategy = "manifest";
@@ -414,15 +483,18 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
             .find(|o| o.name == "data" && !o.trashed)
         {
             let data_children = drive.list_children(&data_folder.id).await?;
-            vault_objects.extend(data_children.into_iter().filter(|o| o.name.ends_with(".vault")));
+            vault_objects.extend(
+                data_children
+                    .into_iter()
+                    .filter(|o| o.name.ends_with(".vault")),
+            );
         }
         let mut seen = HashMap::new();
         for obj in vault_objects {
             if let Ok(enc_bytes) = drive.download(&obj.id).await {
-                if let Ok(dec) = crypto::decrypt_file(
-                    &file_wrap_key,
-                    &EncryptedVaultFile { bytes: enc_bytes },
-                ) {
+                if let Ok(dec) =
+                    crypto::decrypt_file(&file_wrap_key, &EncryptedVaultFile { bytes: enc_bytes })
+                {
                     if let Ok(safe_rel) = paths::sanitize_relative_path(&dec.metadata.rel_path) {
                         seen.insert(safe_rel, (obj, dec));
                     }
@@ -451,6 +523,46 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
         restored_entries = seen.len();
     }
 
+    // 4. Restore the keyed audit chain from the newest valid encrypted audit
+    // segment when it is available; entries already present from a DB snapshot
+    // are left unchanged.
+    if let Some(meta_children) = meta_children.as_ref() {
+        if let Some(audit_folder) = meta_children
+            .iter()
+            .find(|obj| obj.name == "audit" && !obj.trashed)
+        {
+            let mut segments = drive.list_children(&audit_folder.id).await?;
+            segments.sort_by(|a, b| b.name.cmp(&a.name));
+            let audit_key = crypto::derive_subkey(&master_key, b"audit")?;
+            let mut restored_audit: Option<Vec<crate::audit::AuditEntry>> = None;
+            for seg in segments {
+                if !seg.name.ends_with(".vaud") {
+                    continue;
+                }
+                if let Ok(enc_bytes) = drive.download(&seg.id).await {
+                    if let Ok(dec) =
+                        crypto::decrypt_file(&audit_key, &EncryptedVaultFile { bytes: enc_bytes })
+                    {
+                        if sync::hash_bytes(&dec.plaintext) == dec.metadata.plaintext_hash {
+                            if let Ok(entries) = serde_json::from_slice::<
+                                Vec<crate::audit::AuditEntry>,
+                            >(&dec.plaintext)
+                            {
+                                restored_audit = Some(entries);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(entries) = restored_audit {
+                let conn = db::open_or_create(db_path, &db_key)?;
+                crate::audit::restore_audit_entries(&conn, &entries)
+                    .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+            }
+        }
+    }
+
     let mut downloaded_files = 0usize;
     if mode == RestoreMode::DownloadAll {
         std::fs::create_dir_all(local_root)?;
@@ -462,10 +574,8 @@ pub async fn restore_vault_from_drive<D: DriveApi>(
             }
             if let Some(remote_id) = file.remote_id.as_deref() {
                 let enc_bytes = drive.download(remote_id).await?;
-                let dec = crypto::decrypt_file(
-                    &file_wrap_key,
-                    &EncryptedVaultFile { bytes: enc_bytes },
-                )?;
+                let dec =
+                    crypto::decrypt_file(&file_wrap_key, &EncryptedVaultFile { bytes: enc_bytes })?;
                 if sync::hash_bytes(&dec.plaintext) != dec.metadata.plaintext_hash {
                     return Err(VaultError::Crypto(crypto::CryptoError::Aead));
                 }
@@ -498,7 +608,11 @@ pub async fn verify_vault<D: DriveApi>(
 
     let mut checked_objects = 0usize;
     let mut failed_objects = Vec::new();
-    for file in tracked.into_iter().filter(|f| f.deleted_at.is_none()).take(sample_limit) {
+    for file in tracked
+        .into_iter()
+        .filter(|f| f.deleted_at.is_none())
+        .take(sample_limit)
+    {
         let Some(remote_id) = file.remote_id else {
             continue;
         };
@@ -522,6 +636,7 @@ pub async fn verify_vault<D: DriveApi>(
 }
 
 fn write_atomic_noclobber(path: &Path, payload: &[u8]) -> Result<(), VaultError> {
+    let path = paths::platform_fs_path(path);
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -532,12 +647,24 @@ fn write_atomic_noclobber(path: &Path, payload: &[u8]) -> Result<(), VaultError>
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(payload)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(path)
-        .map_err(|error| VaultError::Io(error.error))?;
-    Ok(())
+    let mut attempts = 0u32;
+    loop {
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if attempts < 4 && paths::is_retryable_sharing_violation(error.error.kind()) =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempts)));
+                tmp = error.file;
+            }
+            Err(error) => return Err(VaultError::Io(error.error)),
+        }
+    }
 }
 
 fn write_atomic_replace(path: &Path, payload: &[u8]) -> Result<(), VaultError> {
+    let path = paths::platform_fs_path(path);
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
     })?;
@@ -545,9 +672,20 @@ fn write_atomic_replace(path: &Path, payload: &[u8]) -> Result<(), VaultError> {
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(payload)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|error| VaultError::Io(error.error))?;
-    Ok(())
+    let mut attempts = 0u32;
+    loop {
+        match tmp.persist(&path) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if attempts < 4 && paths::is_retryable_sharing_violation(error.error.kind()) =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempts)));
+                tmp = error.file;
+            }
+            Err(error) => return Err(VaultError::Io(error.error)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +713,10 @@ mod tests {
         }
 
         fn store_key(&self, _key: &[u8; 32]) -> Result<(), db::DbError> {
+            Ok(())
+        }
+
+        fn delete_key(&self) -> Result<(), db::DbError> {
             Ok(())
         }
 
@@ -734,14 +876,27 @@ mod tests {
         let pc1_files = pc1.path().join("MyFiles");
         let pc1_backups = pc1.path().join("backups");
         let pc1_usb = pc1.path().join("usb_backups");
-        std::fs::create_dir_all(&pc1_files).expect("mkdir");
+        std::fs::create_dir_all(pc1_files.join("clients/acme")).expect("mkdir");
         std::fs::write(pc1_files.join("deed.pdf"), b"land-title-deed").expect("write");
         std::fs::write(pc1_files.join("notes.txt"), b"client-notes").expect("write");
+        std::fs::write(
+            pc1_files.join("deed (conflict PC1 2026-12-12).pdf"),
+            b"conflict-deed-copy",
+        )
+        .expect("write conflict");
+        std::fs::write(
+            pc1_files.join("clients/acme/contract.pdf"),
+            b"held-contract",
+        )
+        .expect("write contract");
 
-        let creation = crypto::create_vault("strong-pass").expect("create vault");
+        let creation = crypto::create_vault("strong-correct horse battery").expect("create vault");
         write_vault_keys(&pc1_keys, &creation.keys).expect("write keys");
-        let mk = crypto::unwrap_master_key_with_passphrase(&creation.keys, "strong-pass")
-            .expect("unwrap");
+        let mk = crypto::unwrap_master_key_with_passphrase(
+            &creation.keys,
+            "strong-correct horse battery",
+        )
+        .expect("unwrap");
         let file_wrap_key = crypto::derive_subkey(&mk, b"file-wrap").expect("file-wrap");
 
         let layout = ensure_drive_layout(&drive).await.expect("layout");
@@ -750,7 +905,8 @@ mod tests {
             .expect("upload keys");
 
         let db = DbRuntime::default();
-        db.open_if_needed(&pc1_db_path, &db_key_store).expect("open db");
+        db.open_if_needed(&pc1_db_path, &db_key_store)
+            .expect("open db");
         let trash = LocalVaultTrash::new(pc1.path().join("trash"));
         run_sync_once(
             &db,
@@ -768,6 +924,64 @@ mod tests {
         .await
         .expect("initial sync");
 
+        let audit_key = crate::audit::audit_key_from_master(&mk).expect("audit key");
+        db.with_conn(|conn| {
+            crate::audit::append_audit_entry(
+                conn,
+                &audit_key,
+                clock.now_unix(),
+                "PC1",
+                "vault_created",
+                None,
+                "ok",
+                None,
+            )
+            .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+            crate::audit::append_audit_entry(
+                conn,
+                &audit_key,
+                clock.now_unix(),
+                "PC1",
+                "file_created",
+                Some("deed.pdf"),
+                "ok",
+                None,
+            )
+            .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+            crate::retention::set_retention_policy(
+                conn,
+                &crate::retention::RetentionPolicy {
+                    scope: "default".to_string(),
+                    trash_days: 45,
+                    keep_versions: 7,
+                    keep_days: 120,
+                },
+                clock.now_unix(),
+                "PC1",
+                &audit_key,
+            )
+            .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+            crate::retention::set_legal_hold(
+                conn,
+                "clients/acme",
+                true,
+                clock.now_unix(),
+                "PC1",
+                &audit_key,
+            )
+            .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+            crate::retention::soft_delete_file(
+                conn,
+                "notes.txt",
+                clock.now_unix(),
+                "PC1",
+                &audit_key,
+            )
+            .map_err(|error| db::DbError::Integrity(error.to_string()))?;
+            Ok(())
+        })
+        .expect("seed retention, legal hold, audit");
+
         let backup = create_backup_snapshot(
             &db,
             &drive,
@@ -783,28 +997,77 @@ mod tests {
 
         let verify = verify_vault(&db, &drive, &mk, 10).await.expect("verify");
         assert!(verify.db_integrity_ok);
-        assert_eq!(verify.checked_objects, 2);
+        assert_eq!(verify.checked_objects, 3);
         assert!(verify.failed_objects.is_empty());
 
         // --- Total Wipe: Fresh PC2 restores from DB snapshot ---
         let pc2 = tempfile::tempdir().expect("pc2");
-        let (report_snap, _) = restore_vault_from_drive(
+        let pc2_db_path = pc2.path().join("vault.db");
+        let (report_snap, restored_mk) = restore_vault_from_drive(
             &drive,
-            &pc2.path().join("vault.db"),
+            &pc2_db_path,
             &db_key_store,
             &pc2.path().join("vault.keys.json"),
             &pc2.path().join("MyFiles"),
-            RestoreCredential::Passphrase(Zeroizing::new("strong-pass".to_string())),
+            RestoreCredential::Passphrase(Zeroizing::new(
+                "strong-correct horse battery".to_string(),
+            )),
             RestoreMode::DownloadAll,
         )
         .await
         .expect("restore via snapshot");
         assert_eq!(report_snap.strategy, "db_snapshot");
-        assert_eq!(report_snap.downloaded_files, 2);
+        assert_eq!(report_snap.downloaded_files, 3);
         assert_eq!(
             std::fs::read(pc2.path().join("MyFiles/deed.pdf")).expect("read deed"),
             b"land-title-deed"
         );
+        assert_eq!(
+            std::fs::read(
+                pc2.path()
+                    .join("MyFiles/deed (conflict PC1 2026-12-12).pdf")
+            )
+            .expect("read conflict"),
+            b"conflict-deed-copy"
+        );
+        assert_eq!(
+            std::fs::read(pc2.path().join("MyFiles/clients/acme/contract.pdf"))
+                .expect("read contract"),
+            b"held-contract"
+        );
+        assert!(!pc2.path().join("MyFiles/notes.txt").exists());
+        let restored_mk_audit_key =
+            crate::audit::audit_key_from_master(&restored_mk).expect("restored audit key");
+        {
+            let conn = db::open_or_create(&pc2_db_path, &[0x55u8; 32]).expect("open restored");
+            let (state, deleted_at, legal_hold): (String, Option<i64>, i64) = conn
+                .query_row(
+                    "SELECT state, deleted_at, legal_hold FROM files WHERE rel_path = 'notes.txt'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("notes row");
+            assert_eq!(state, "deleted");
+            assert!(deleted_at.is_some());
+            assert_eq!(legal_hold, 0);
+            let held: i64 = conn
+                .query_row(
+                    "SELECT legal_hold FROM files WHERE rel_path = 'clients/acme/contract.pdf'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("held row");
+            assert_eq!(held, 1);
+            let policy = crate::retention::get_retention_policy(&conn, "default").expect("policy");
+            assert_eq!(policy.trash_days, 45);
+            assert_eq!(policy.keep_versions, 7);
+            assert_eq!(policy.keep_days, 120);
+            let verification =
+                crate::audit::verify_audit_chain(&conn, Some(&restored_mk_audit_key))
+                    .expect("verify audit");
+            assert!(verification.valid);
+            assert!(verification.checked_entries >= 2);
+        }
 
         // --- Wipe DB snapshots on Drive: Fresh PC3 restores via Manifest ---
         for snap in drive
@@ -815,9 +1078,10 @@ mod tests {
             drive.trash(&snap.id).await.expect("trash snap");
         }
         let pc3 = tempfile::tempdir().expect("pc3");
-        let (report_manifest, _) = restore_vault_from_drive(
+        let pc3_db_path = pc3.path().join("vault.db");
+        let (report_manifest, manifest_mk) = restore_vault_from_drive(
             &drive,
-            &pc3.path().join("vault.db"),
+            &pc3_db_path,
             &db_key_store,
             &pc3.path().join("vault.keys.json"),
             &pc3.path().join("MyFiles"),
@@ -827,7 +1091,43 @@ mod tests {
         .await
         .expect("restore via manifest");
         assert_eq!(report_manifest.strategy, "manifest");
-        assert_eq!(report_manifest.downloaded_files, 2);
+        assert_eq!(report_manifest.downloaded_files, 3);
+        assert_eq!(
+            std::fs::read(
+                pc3.path()
+                    .join("MyFiles/deed (conflict PC1 2026-12-12).pdf")
+            )
+            .expect("read conflict"),
+            b"conflict-deed-copy"
+        );
+        {
+            let conn = db::open_or_create(&pc3_db_path, &[0x55u8; 32]).expect("open manifest");
+            let (state, legal_hold): (String, i64) = conn
+                .query_row(
+                    "SELECT state, legal_hold FROM files WHERE rel_path = 'clients/acme/contract.pdf'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("contract row");
+            assert_eq!(state, "synced");
+            assert_eq!(legal_hold, 1);
+            let notes_deleted: Option<i64> = conn
+                .query_row(
+                    "SELECT deleted_at FROM files WHERE rel_path = 'notes.txt'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("notes row");
+            assert!(notes_deleted.is_some());
+            let policy = crate::retention::get_retention_policy(&conn, "default").expect("policy");
+            assert_eq!(policy.trash_days, 45);
+            let manifest_audit_key =
+                crate::audit::audit_key_from_master(&manifest_mk).expect("manifest audit key");
+            let verification = crate::audit::verify_audit_chain(&conn, Some(&manifest_audit_key))
+                .expect("verify audit");
+            assert!(verification.valid);
+            assert!(verification.checked_entries >= 2);
+        }
 
         // --- Wipe Manifests too: Fresh PC4 rebuilds from data/*.vault objects ---
         for man in drive
@@ -838,22 +1138,39 @@ mod tests {
             drive.trash(&man.id).await.expect("trash manifest");
         }
         let pc4 = tempfile::tempdir().expect("pc4");
-        let (report_rebuild, _) = restore_vault_from_drive(
+        let pc4_db_path = pc4.path().join("vault.db");
+        let (report_rebuild, rebuild_mk) = restore_vault_from_drive(
             &drive,
-            &pc4.path().join("vault.db"),
+            &pc4_db_path,
             &db_key_store,
             &pc4.path().join("vault.keys.json"),
             &pc4.path().join("MyFiles"),
-            RestoreCredential::Passphrase(Zeroizing::new("strong-pass".to_string())),
+            RestoreCredential::Passphrase(Zeroizing::new(
+                "strong-correct horse battery".to_string(),
+            )),
             RestoreMode::DownloadAll,
         )
         .await
         .expect("restore via header rebuild");
         assert_eq!(report_rebuild.strategy, "index_rebuild");
-        assert_eq!(report_rebuild.downloaded_files, 2);
+        assert_eq!(report_rebuild.downloaded_files, 4);
         assert_eq!(
             std::fs::read(pc4.path().join("MyFiles/notes.txt")).expect("read notes"),
             b"client-notes"
         );
+        assert_eq!(
+            std::fs::read(pc4.path().join("MyFiles/clients/acme/contract.pdf"))
+                .expect("read contract"),
+            b"held-contract"
+        );
+        {
+            let conn = db::open_or_create(&pc4_db_path, &[0x55u8; 32]).expect("open rebuild");
+            let rebuild_audit_key =
+                crate::audit::audit_key_from_master(&rebuild_mk).expect("rebuild audit key");
+            let verification = crate::audit::verify_audit_chain(&conn, Some(&rebuild_audit_key))
+                .expect("verify audit");
+            assert!(verification.valid);
+            assert!(verification.checked_entries >= 2);
+        }
     }
 }

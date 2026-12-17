@@ -40,6 +40,29 @@ pub enum CryptoError {
     InvalidHeader,
     #[error("chunk stream is invalid")]
     InvalidChunkStream,
+    #[error("passphrase is too weak: {0}")]
+    WeakPassphrase(String),
+}
+
+pub const MIN_PASSPHRASE_LENGTH: usize = 12;
+pub const MIN_PASSPHRASE_SCORE: zxcvbn::Score = zxcvbn::Score::Three;
+
+/// Enforces the vault passphrase policy: at least 12 characters and a zxcvbn
+/// score of 3 or better. The encrypted key file is stored in Drive, so a weak
+/// passphrase can be attacked offline.
+pub fn validate_passphrase_strength(passphrase: &str) -> Result<(), CryptoError> {
+    if passphrase.chars().count() < MIN_PASSPHRASE_LENGTH {
+        return Err(CryptoError::WeakPassphrase(format!(
+            "use at least {MIN_PASSPHRASE_LENGTH} characters"
+        )));
+    }
+    let entropy = zxcvbn::zxcvbn(passphrase, &[]);
+    if entropy.score() < MIN_PASSPHRASE_SCORE {
+        return Err(CryptoError::WeakPassphrase(
+            "choose a less predictable passphrase".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,6 +115,7 @@ pub struct VaultCreation {
 }
 
 pub fn create_vault(passphrase: &str) -> Result<VaultCreation, CryptoError> {
+    validate_passphrase_strength(passphrase)?;
     let mk = Zeroizing::new(random_key());
     let recovery_key = Zeroizing::new(random_key());
 
@@ -174,7 +198,12 @@ pub fn encrypt_file(
     plaintext: &[u8],
 ) -> Result<EncryptedVaultFile, CryptoError> {
     let mut bytes = Vec::with_capacity(plaintext.len() + 256);
-    encrypt_stream(file_wrap_key, metadata, std::io::Cursor::new(plaintext), &mut bytes)?;
+    encrypt_stream(
+        file_wrap_key,
+        metadata,
+        std::io::Cursor::new(plaintext),
+        &mut bytes,
+    )?;
     Ok(EncryptedVaultFile { bytes })
 }
 
@@ -204,7 +233,10 @@ pub fn encrypt_stream<R: Read, W: Write>(
 
     write_all_crypto(&mut writer, &header_aad)?;
     write_all_crypto(&mut writer, &metadata_nonce)?;
-    write_all_crypto(&mut writer, &(metadata_ciphertext.len() as u32).to_le_bytes())?;
+    write_all_crypto(
+        &mut writer,
+        &(metadata_ciphertext.len() as u32).to_le_bytes(),
+    )?;
     write_all_crypto(&mut writer, &metadata_ciphertext)?;
 
     let stream_cipher = XChaCha20Poly1305::new(Key::from_slice(dek.as_ref()));
@@ -318,8 +350,7 @@ pub fn decrypt_stream<R: Read, W: Write>(
         GenericArray::from_slice(&stream_nonce),
     );
 
-    let mut current = read_next_chunk(&mut reader)?
-        .ok_or(CryptoError::InvalidChunkStream)?;
+    let mut current = read_next_chunk(&mut reader)?.ok_or(CryptoError::InvalidChunkStream)?;
     loop {
         match read_next_chunk(&mut reader)? {
             Some(next) => {
@@ -530,7 +561,9 @@ fn to_fixed_24(input: &[u8]) -> Result<[u8; 24], CryptoError> {
 }
 
 fn write_all_crypto<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), CryptoError> {
-    writer.write_all(bytes).map_err(|_| CryptoError::InvalidHeader)
+    writer
+        .write_all(bytes)
+        .map_err(|_| CryptoError::InvalidHeader)
 }
 
 fn read_chunk_fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, CryptoError> {
@@ -663,12 +696,18 @@ mod tests {
 
     #[test]
     fn passphrase_change_rewraps_master_key_only() {
-        let vault = create_vault("old-pass").expect("vault");
-        let mk_before = unwrap_master_key_with_passphrase(&vault.keys, "old-pass").expect("unwrap");
-        let rewrapped = rewrap_master_key_with_new_passphrase(&vault.keys, "old-pass", "new-pass")
-            .expect("rewrap");
+        let vault = create_vault("old-correct horse battery").expect("vault");
+        let mk_before = unwrap_master_key_with_passphrase(&vault.keys, "old-correct horse battery")
+            .expect("unwrap");
+        let rewrapped = rewrap_master_key_with_new_passphrase(
+            &vault.keys,
+            "old-correct horse battery",
+            "new-correct horse battery",
+        )
+        .expect("rewrap");
 
-        let mk_after = unwrap_master_key_with_passphrase(&rewrapped, "new-pass").expect("unwrap");
+        let mk_after = unwrap_master_key_with_passphrase(&rewrapped, "new-correct horse battery")
+            .expect("unwrap");
         assert_eq!(mk_before, mk_after);
         assert_eq!(vault.keys.recovery, rewrapped.recovery);
         assert_ne!(vault.keys.passphrase, rewrapped.passphrase);
@@ -676,8 +715,9 @@ mod tests {
 
     #[test]
     fn streaming_encryption_handles_multichunk_interoperability() {
-        let vault = create_vault("stream-pass").expect("vault");
-        let mk = unwrap_master_key_with_passphrase(&vault.keys, "stream-pass").expect("mk");
+        let vault = create_vault("stream-correct horse battery").expect("vault");
+        let mk = unwrap_master_key_with_passphrase(&vault.keys, "stream-correct horse battery")
+            .expect("mk");
         let file_wrap_key = derive_subkey(&mk, b"file-wrap").expect("subkey");
         let plaintext = vec![0x42u8; super::CHUNK_SIZE + 512];
         let metadata = FileMetadata {
@@ -706,5 +746,12 @@ mod tests {
         .expect("file decrypt");
         assert_eq!(decrypted.metadata, metadata);
         assert_eq!(decrypted.plaintext, plaintext);
+    }
+
+    #[test]
+    fn passphrase_strength_requires_length_and_score() {
+        assert!(super::validate_passphrase_strength("Short1!").is_err());
+        assert!(super::validate_passphrase_strength("password1234").is_err());
+        assert!(super::validate_passphrase_strength("correct horse battery staple 2026").is_ok());
     }
 }

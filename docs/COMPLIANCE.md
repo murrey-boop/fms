@@ -10,7 +10,7 @@
    - No vendor telemetry, analytics, or vendor-hosted storage is included.
 2. **Accountability & tamper-evident audit trail (`audit_log`)**
    - Every key security, retention, export, and sync event is recorded with UTC timestamp, actor, object reference, and result.
-   - Entries are hash-chained (`BLAKE3(prev_hash || canonical_json(entry))`) and verifiable in the UI (`verify_audit_chain`) or exportable to CSV/PDF (`export_audit`).
+   - Entries are keyed BLAKE3 hash-chained (`chain_version` 2, keyed with the `audit` HKDF subkey) and verifiable in the UI (`verify_audit_chain`, which reports the chain head) or exportable to CSV/PDF (`export_audit`). The log is tamper-evident, not tamper-proof, and records only what the app observes.
 3. **Retention, soft-delete, and legal hold (`retention/`)**
    - Deletes are soft (`deleted_at` timestamp, default 30-day retention) before permanent purge.
    - Legal hold (`set_legal_hold`) blocks permanent deletion and purge for held matters/folders, and every hold change is audited.

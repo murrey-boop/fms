@@ -15,8 +15,9 @@ const DB_KEY_SERVICE: &str = "com.murrey.vault-sync.db";
 const DB_KEY_ACCOUNT: &str = "sqlcipher-key";
 
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(
-        "
+    Migrations::new(vec![
+        M::up(
+            "
 CREATE TABLE IF NOT EXISTS files (
   id INTEGER PRIMARY KEY,
   rel_path TEXT NOT NULL UNIQUE,
@@ -77,7 +78,9 @@ CREATE TABLE IF NOT EXISTS sync_state (
   value TEXT
 );
 ",
-    )])
+        ),
+        M::up("ALTER TABLE audit_log ADD COLUMN chain_version INTEGER NOT NULL DEFAULT 1;"),
+    ])
 }
 
 #[derive(Debug, Error)]
@@ -123,6 +126,7 @@ pub struct TrackedFile {
     pub version: u64,
     pub state: String,
     pub deleted_at: Option<i64>,
+    pub legal_hold: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +173,7 @@ pub struct DbOpenStatus {
 pub trait DbKeyStore: Send + Sync {
     fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, DbError>;
     fn store_key(&self, key: &[u8; 32]) -> Result<(), DbError>;
+    fn delete_key(&self) -> Result<(), DbError>;
     fn self_test(&self) -> Result<(), DbError>;
     fn backend_name(&self) -> &'static str;
 }
@@ -197,6 +202,13 @@ impl DbKeyStore for CredentialManagerDbKeyStore {
         Self::entry()?
             .set_password(&hex)
             .map_err(|error| DbError::KeyStorage(error.to_string()))
+    }
+
+    fn delete_key(&self) -> Result<(), DbError> {
+        match Self::entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(DbError::KeyStorage(error.to_string())),
+        }
     }
 
     fn self_test(&self) -> Result<(), DbError> {
@@ -307,6 +319,18 @@ impl DbRuntime {
         Ok(guard.status.clone())
     }
 
+    /// Closes the connection and removes the cached database key from secure
+    /// storage (used by kiosk/shared-PC mode). The encrypted database file is
+    /// left untouched and will report `KeyMissing` until restored or re-keyed.
+    pub fn forget_key_and_close(&self, key_store: &dyn DbKeyStore) -> Result<(), DbError> {
+        {
+            let mut guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
+            guard.conn = None;
+            guard.status = DbOpenStatus::default();
+        }
+        key_store.delete_key()
+    }
+
     pub fn retry_open(&self, path: &Path, key_store: &dyn DbKeyStore) -> Result<(), DbError> {
         {
             let mut guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
@@ -348,10 +372,7 @@ impl DbRuntime {
         Ok(backup_path)
     }
 
-    pub fn archive_database_for_restore(
-        &self,
-        path: &Path,
-    ) -> Result<Option<PathBuf>, DbError> {
+    pub fn archive_database_for_restore(&self, path: &Path) -> Result<Option<PathBuf>, DbError> {
         {
             let mut guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
             guard.conn = None;
@@ -520,7 +541,9 @@ fn open_database(
                 {
                     DbOpenState::WrongKey
                 }
-                DbError::Integrity(detail) if detail.contains("unreadable with the current key") => {
+                DbError::Integrity(detail)
+                    if detail.contains("unreadable with the current key") =>
+                {
                     DbOpenState::WrongKey
                 }
                 DbError::Integrity(_) | DbError::Migrate(_) => DbOpenState::Corrupt,
@@ -534,7 +557,10 @@ fn open_database(
 fn log_db_diagnostics(path: &Path, backend: &str, key_status: &str) {
     let absolute_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let metadata = std::fs::metadata(path).ok();
-    let size = metadata.as_ref().map(|m| m.len().to_string()).unwrap_or_else(|| "missing".to_string());
+    let size = metadata
+        .as_ref()
+        .map(|m| m.len().to_string())
+        .unwrap_or_else(|| "missing".to_string());
     let modified = metadata
         .and_then(|m| m.modified().ok())
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -661,10 +687,11 @@ pub fn query_files(conn: &Connection) -> Result<Vec<FileRecord>, DbError> {
 
 pub fn list_tracked_files(conn: &Connection) -> Result<Vec<TrackedFile>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, rel_path, remote_id, object_uuid, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at FROM files ORDER BY rel_path ASC",
+        "SELECT id, rel_path, remote_id, object_uuid, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at, legal_hold FROM files ORDER BY rel_path ASC",
     )?;
     let rows = stmt.query_map([], |row| {
         let version: i64 = row.get(9)?;
+        let legal_hold: i64 = row.get(12)?;
         Ok(TrackedFile {
             id: row.get(0)?,
             rel_path: row.get(1)?,
@@ -678,6 +705,7 @@ pub fn list_tracked_files(conn: &Connection) -> Result<Vec<TrackedFile>, DbError
             version: version.max(0) as u64,
             state: row.get(10)?,
             deleted_at: row.get(11)?,
+            legal_hold: legal_hold != 0,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -815,7 +843,11 @@ pub fn set_queue_status(
 }
 
 pub fn get_sync_state(conn: &Connection, key: &str) -> Result<Option<String>, DbError> {
-    match conn.query_row("SELECT value FROM sync_state WHERE key = ?1", [key], |row| row.get(0)) {
+    match conn.query_row(
+        "SELECT value FROM sync_state WHERE key = ?1",
+        [key],
+        |row| row.get(0),
+    ) {
         Ok(value) => Ok(Some(value)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(error) => Err(DbError::Open(error)),
@@ -917,6 +949,10 @@ mod tests {
             Ok(())
         }
 
+        fn delete_key(&self) -> Result<(), super::DbError> {
+            Ok(())
+        }
+
         fn self_test(&self) -> Result<(), super::DbError> {
             Ok(())
         }
@@ -963,6 +999,13 @@ mod tests {
                 .map_err(|error| super::DbError::KeyStorage(error.to_string()))
         }
 
+        fn delete_key(&self) -> Result<(), super::DbError> {
+            match self.entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(error) => Err(super::DbError::KeyStorage(error.to_string())),
+            }
+        }
+
         fn self_test(&self) -> Result<(), super::DbError> {
             CredentialManagerDbKeyStore.self_test()
         }
@@ -998,6 +1041,11 @@ mod tests {
         fn store_key(&self, key: &[u8; 32]) -> Result<(), super::DbError> {
             self.stores.fetch_add(1, Ordering::SeqCst);
             *self.key.lock().expect("test key lock") = Some(*key);
+            Ok(())
+        }
+
+        fn delete_key(&self) -> Result<(), super::DbError> {
+            *self.key.lock().expect("test key lock") = None;
             Ok(())
         }
 
@@ -1072,23 +1120,32 @@ mod tests {
         if let Ok(native_store) = native_store {
             if native_store.self_test().is_ok() {
                 let first_launch = DbRuntime::default();
-                first_launch
-                    .open_if_needed(&path, &native_store)
-                    .expect("first native-backed open");
-                assert_eq!(
-                    first_launch.status().expect("status").state,
-                    DbOpenState::Fresh
-                );
-                drop(first_launch);
-                let second_launch = DbRuntime::default();
-                second_launch
-                    .open_if_needed(&path, &native_store)
-                    .expect("second native-backed open");
-                assert_eq!(
-                    second_launch.status().expect("status").state,
-                    DbOpenState::Ready
-                );
-                return;
+                let native_available = match first_launch.open_if_needed(&path, &native_store) {
+                    Ok(()) => true,
+                    Err(super::DbError::CachedOpenFailure(detail))
+                        if detail.contains("secure storage unavailable") =>
+                    {
+                        false
+                    }
+                    Err(error) => panic!("first native-backed open failed: {error:?}"),
+                };
+                if native_available {
+                    assert_eq!(
+                        first_launch.status().expect("status").state,
+                        DbOpenState::Fresh
+                    );
+                    drop(first_launch);
+                    let second_launch = DbRuntime::default();
+                    second_launch
+                        .open_if_needed(&path, &native_store)
+                        .expect("second native-backed open");
+                    assert_eq!(
+                        second_launch.status().expect("status").state,
+                        DbOpenState::Ready
+                    );
+                    return;
+                }
+                let _ = std::fs::remove_file(&path);
             }
         }
 
@@ -1138,7 +1195,10 @@ mod tests {
         runtime
             .open_if_needed(&path, &TestKeyStore::new(Some([0x22; 32])))
             .expect_err("wrong key");
-        assert_eq!(runtime.status().expect("status").state, DbOpenState::WrongKey);
+        assert_eq!(
+            runtime.status().expect("status").state,
+            DbOpenState::WrongKey
+        );
         assert_eq!(std::fs::read(&path).expect("read unchanged"), original);
     }
 
@@ -1170,7 +1230,10 @@ mod tests {
         runtime
             .open_if_needed(&path, &TestKeyStore::new(Some([0x31; 32])))
             .expect_err("corrupted database");
-        assert_eq!(runtime.status().expect("status").state, DbOpenState::Corrupt);
+        assert_eq!(
+            runtime.status().expect("status").state,
+            DbOpenState::Corrupt
+        );
     }
 
     #[test]
@@ -1180,8 +1243,12 @@ mod tests {
         open_or_create(&path, &[0x41; 32]).expect("create fixture");
         let key_store = TestKeyStore::new(Some([0x42; 32]));
         let runtime = DbRuntime::default();
-        runtime.open_if_needed(&path, &key_store).expect_err("wrong key");
-        runtime.open_if_needed(&path, &key_store).expect_err("cached failure");
+        runtime
+            .open_if_needed(&path, &key_store)
+            .expect_err("wrong key");
+        runtime
+            .open_if_needed(&path, &key_store)
+            .expect_err("cached failure");
         assert_eq!(key_store.loads.load(Ordering::SeqCst), 1);
         assert_eq!(key_store.tests.load(Ordering::SeqCst), 1);
     }
@@ -1223,6 +1290,9 @@ mod tests {
             fn store_key(&self, _key: &[u8; 32]) -> Result<(), super::DbError> {
                 panic!("key storage must not follow failed self-test");
             }
+            fn delete_key(&self) -> Result<(), super::DbError> {
+                Ok(())
+            }
             fn self_test(&self) -> Result<(), super::DbError> {
                 Err(super::DbError::KeyStorage("probe failed".to_string()))
             }
@@ -1234,7 +1304,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("vault.db");
         let runtime = DbRuntime::default();
-        runtime.open_if_needed(&path, &FailingStore).expect_err("storage unavailable");
+        runtime
+            .open_if_needed(&path, &FailingStore)
+            .expect_err("storage unavailable");
         assert_eq!(
             runtime.status().expect("status").state,
             DbOpenState::SecureStorageUnavailable
@@ -1266,7 +1338,9 @@ mod tests {
         let original = std::fs::read(&path).expect("read fixture");
         let key_store = TestKeyStore::new(Some([0x52; 32]));
         let runtime = DbRuntime::default();
-        runtime.open_if_needed(&path, &key_store).expect_err("wrong key");
+        runtime
+            .open_if_needed(&path, &key_store)
+            .expect_err("wrong key");
         let archived = runtime
             .move_aside_and_start_fresh(&path, &key_store)
             .expect("move aside");
