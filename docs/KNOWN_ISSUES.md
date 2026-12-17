@@ -56,11 +56,11 @@ acceptance requires a Windows VM run (see `docs/LIVE_TEST_CHECKLIST.md`):
   case-only renames, and edit-plus-rename) on a real NTFS volume in the Windows
   VM; cross-platform rename logic is integration-tested on Linux.
 
-## `cargo audit` requires online advisory database
+## `cargo audit` needs advisory database access
 
-`cargo audit` is wired into GitHub Actions CI. Local offline environments cannot
-run it without a cached advisory database. Confirm the CI job passes in GitHub
-Actions.
+`cargo audit` is wired into GitHub Actions CI and currently passes there. Local
+offline environments need a cached advisory database (or network access) to run
+the same check.
 
 ## Unsigned Windows installer
 

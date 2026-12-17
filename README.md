@@ -112,7 +112,7 @@ sudo pacman -Syu
 
 ## Security & verification status
 
-Automated checks that have been run locally on the current tree:
+Automated checks that have been run on the current tree:
 
 - [x] Client-side XChaCha20-Poly1305 STREAM encryption + Argon2id passphrase and Base32 recovery envelopes
 - [x] SQLCipher-encrypted local SQLite database with raw 256-bit key, pinned cipher settings, and `PRAGMA integrity_check`
@@ -121,15 +121,16 @@ Automated checks that have been run locally on the current tree:
 - [x] Strict Tauri CSP (`default-src 'self'`) and minimal capabilities (`core:default`, `opener:default`, `dialog:default`)
 - [x] Passphrase strength policy tests, keyed audit-chain/tamper/legacy-migration tests, retention scheduler and legal-hold tests, total-wipe restore tests, conflict/retry/quarantine tests
 - [x] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `npm run build` pass locally
+- [x] GitHub Actions CI passes on both `ubuntu-latest` and `windows-latest`
+- [x] `cargo audit` passes against the online advisory database
+- [x] Unsigned Windows MSI/NSIS artifact builds and uploads in CI
 
-Not yet proven in this environment:
+Remaining manual verification:
 
-- [ ] GitHub Actions run on both `ubuntu-latest` and `windows-latest`
-- [ ] `cargo audit` against the online advisory database
-- [ ] Unsigned Windows MSI/NSIS installer built and installed on a Windows VM
+- [ ] Install the CI-built MSI/NSIS artifact on a Windows VM
 - [ ] Sign Windows MSI/NSIS installer with an Authenticode certificate before distribution
 - [ ] Complete live Google OAuth Desktop account test and clean-VM restore (`docs/LIVE_TEST_CHECKLIST.md`)
-- [ ] Manual Windows checks for Credential Manager, BitLocker notice, start-with-Windows, single-instance focus, and `\\?\` long paths
+- [ ] Manual Windows checks for Credential Manager, BitLocker notice, start-with-Windows, single-instance focus, `\\?\` long paths, Recycle Bin restore, and NTFS rename detection
 
 ## Architecture, security, compliance, and UI docs
 
