@@ -957,7 +957,7 @@ fn decode_hex_key(hex: &str) -> Result<Zeroizing<[u8; 32]>, DbError> {
         ));
     }
     let mut out = Zeroizing::new([0u8; 32]);
-    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk)
             .map_err(|_| DbError::KeyStorage("stored SQLCipher key is not UTF-8".to_string()))?;
         out[idx] = u8::from_str_radix(s, 16)
