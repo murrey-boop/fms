@@ -20,19 +20,23 @@ pub enum PathError {
 /// filesystem calls are not limited by the legacy 260-character `MAX_PATH`.
 /// Returns `None` for relative paths and already-prefixed paths.
 pub fn windows_extended_length_path(path: &str) -> Option<String> {
-    if path.starts_with(r"\\?\") || path.is_empty() {
+    if path.is_empty() {
         return None;
     }
-    if let Some(unc) = path.strip_prefix(r"\\") {
+    // Extended-length (`\\?\`) paths disable Win32 slash normalization, so
+    // convert any forward slashes before adding the prefix.
+    let normalized = path.replace('/', r"\");
+    if normalized.starts_with(r"\\?\") {
+        return None;
+    }
+    if let Some(unc) = normalized.strip_prefix(r"\\") {
         return Some(format!(r"\\?\UNC\{unc}"));
     }
-    let bytes = path.as_bytes();
-    let is_drive_absolute = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let bytes = normalized.as_bytes();
+    let is_drive_absolute =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
     if is_drive_absolute {
-        return Some(format!(r"\\?\{path}"));
+        return Some(format!(r"\\?\{normalized}"));
     }
     None
 }
@@ -145,6 +149,10 @@ mod tests {
             windows_extended_length_path(r"C:\Users\Murrey\Documents\VaultSync\long-file-name.txt")
                 .as_deref(),
             Some(r"\\?\C:\Users\Murrey\Documents\VaultSync\long-file-name.txt")
+        );
+        assert_eq!(
+            windows_extended_length_path(r"C:/Users/Murrey/Documents/VaultSync/a.txt").as_deref(),
+            Some(r"\\?\C:\Users\Murrey\Documents\VaultSync\a.txt")
         );
         assert_eq!(
             windows_extended_length_path(r"\\server\share\vault").as_deref(),
