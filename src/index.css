@@ -1,37 +1,65 @@
 @import "tailwindcss";
 
 :root {
-  --background: #f3f4f6;
-  --foreground: #111827;
-  --card: #ffffff;
-  --card-foreground: #111827;
-  --muted: #f3f4f6;
-  --muted-foreground: #6b7280;
-  --border: #e5e7eb;
-  --input: #d1d5db;
-  --primary: #1d4ed8;
-  --primary-foreground: #ffffff;
-  --destructive: #b91c1c;
-  --destructive-foreground: #ffffff;
-  --ring: #2563eb;
-  --radius: 0.5rem;
+  color-scheme: dark;
+  --background: #080c10;
+  --foreground: #ecf1e9;
+  --card: #0f151b;
+  --card-foreground: #ecf1e9;
+  --card-raised: #151d25;
+  --muted: #18212a;
+  --muted-foreground: #8c9ba6;
+  --border: rgba(148, 172, 191, 0.16);
+  --border-strong: rgba(148, 172, 191, 0.3);
+  --input: #2a3845;
+  --primary: #d7f36b;
+  --primary-foreground: #111708;
+  --accent: #74e2cc;
+  --accent-foreground: #05211c;
+  --warning: #f4c76b;
+  --warning-foreground: #281c03;
+  --destructive: #ff8278;
+  --destructive-foreground: #290908;
+  --ring: #d7f36b;
+  --sidebar: #06090c;
+  --sidebar-foreground: #edf1eb;
+  --sidebar-muted: #7f8f9b;
+  --sidebar-border: rgba(148, 172, 191, 0.13);
+  --canvas-glow-a: rgba(215, 243, 107, 0.11);
+  --canvas-glow-b: rgba(116, 226, 204, 0.08);
+  --grid-line: rgba(148, 172, 191, 0.045);
+  --radius: 0.9rem;
 }
 
-@media (prefers-color-scheme: dark) {
+@media (prefers-color-scheme: light) {
   :root {
-    --background: #111827;
-    --foreground: #e5e7eb;
-    --card: #1f2937;
-    --card-foreground: #e5e7eb;
-    --muted: #111827;
-    --muted-foreground: #9ca3af;
-    --border: #374151;
-    --input: #4b5563;
-    --primary: #1d4ed8;
-    --primary-foreground: #ffffff;
-    --destructive: #fca5a5;
-    --destructive-foreground: #111827;
-    --ring: #2563eb;
+    color-scheme: light;
+    --background: #f4f1e8;
+    --foreground: #172019;
+    --card: #fffdf7;
+    --card-foreground: #172019;
+    --card-raised: #fffaf0;
+    --muted: #ede8da;
+    --muted-foreground: #67716a;
+    --border: rgba(39, 54, 44, 0.14);
+    --border-strong: rgba(39, 54, 44, 0.28);
+    --input: #c9c2b0;
+    --primary: #1f3d31;
+    --primary-foreground: #f8faef;
+    --accent: #9a4d22;
+    --accent-foreground: #fff9f3;
+    --warning: #98620c;
+    --warning-foreground: #fff8e8;
+    --destructive: #b52a20;
+    --destructive-foreground: #fff8f4;
+    --ring: #1f3d31;
+    --sidebar: #142019;
+    --sidebar-foreground: #f2f4e8;
+    --sidebar-muted: #9bae9f;
+    --sidebar-border: rgba(255, 255, 255, 0.1);
+    --canvas-glow-a: rgba(214, 190, 121, 0.22);
+    --canvas-glow-b: rgba(31, 61, 49, 0.09);
+    --grid-line: rgba(39, 54, 44, 0.045);
   }
 }
 
@@ -40,20 +68,148 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
+  --color-card-raised: var(--card-raised);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
   --color-input: var(--input);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-muted: var(--sidebar-muted);
+  --color-sidebar-border: var(--sidebar-border);
   --radius-lg: var(--radius);
+  --font-sans: "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, -apple-system,
+    blinkmacsystemfont, sans-serif;
+  --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia,
+    ui-serif, serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono",
+    ui-monospace, monospace;
 }
 
 @layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    background: var(--background);
+  }
+
   body {
-    @apply bg-background text-foreground font-sans antialiased;
+    margin: 0;
+    min-width: 320px;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  input,
+  select {
+    font: inherit;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--primary) 55%, transparent);
+    color: var(--primary-foreground);
+  }
+
+  select option {
+    background: var(--card);
+    color: var(--card-foreground);
+  }
+
+  ::-webkit-scrollbar {
+    height: 10px;
+    width: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--muted-foreground) 30%, transparent);
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background-clip: padding-box;
+  }
+}
+
+.app-canvas {
+  position: relative;
+  min-height: 100vh;
+  background-color: var(--background);
+  background-image:
+    radial-gradient(ellipse 70% 45% at 82% -8%, var(--canvas-glow-a), transparent 72%),
+    radial-gradient(ellipse 55% 45% at -5% 100%, var(--canvas-glow-b), transparent 72%);
+  background-attachment: fixed;
+}
+
+.app-canvas::before {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background-image:
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 44px 44px;
+  content: "";
+  mask-image: linear-gradient(to bottom, black, transparent 72%);
+  pointer-events: none;
+}
+
+.app-canvas > * {
+  position: relative;
+  z-index: 1;
+}
+
+.animate-rise {
+  animation: rise 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.spin-slow {
+  animation: spin 2.4s linear infinite;
+}
+
+.orbit-dash {
+  animation: spin 18s linear infinite;
+  transform-origin: center;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise,
+  .spin-slow,
+  .orbit-dash {
+    animation: none;
   }
 }

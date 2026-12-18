@@ -60,6 +60,10 @@ pub struct FileRow {
     pub rel_path: String,
     pub state: String,
     pub version: u64,
+    pub size: Option<i64>,
+    pub legal_hold: bool,
+    pub deleted_at: Option<i64>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,6 +158,21 @@ pub fn move_damaged_database_aside(
         .ok_or_else(|| "Moved database filename is unavailable.".to_string())
 }
 
+fn map_file_rows(files: Vec<db::FileRecord>) -> Vec<FileRow> {
+    files
+        .into_iter()
+        .map(|file| FileRow {
+            rel_path: file.rel_path,
+            state: file.state,
+            version: file.version,
+            size: file.size,
+            legal_hold: file.legal_hold,
+            deleted_at: file.deleted_at,
+            updated_at: file.updated_at,
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub fn list_files(
     app: AppHandle,
@@ -161,14 +180,19 @@ pub fn list_files(
 ) -> Result<Vec<FileRow>, String> {
     ensure_db_open(&app, &db_runtime)?;
     let files = db_runtime.list_files().map_err(|error| error.to_string())?;
-    Ok(files
-        .into_iter()
-        .map(|file| FileRow {
-            rel_path: file.rel_path,
-            state: file.state,
-            version: file.version,
-        })
-        .collect())
+    Ok(map_file_rows(files))
+}
+
+#[tauri::command]
+pub fn list_trash(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+) -> Result<Vec<FileRow>, String> {
+    ensure_db_open(&app, &db_runtime)?;
+    let files = db_runtime
+        .list_trash_files()
+        .map_err(|error| error.to_string())?;
+    Ok(map_file_rows(files))
 }
 
 #[tauri::command]

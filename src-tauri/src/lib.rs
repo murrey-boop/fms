@@ -101,6 +101,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::retry_db_open,
             commands::move_damaged_database_aside,
             commands::list_files,
+            commands::list_trash,
             commands::get_vault_status,
             commands::create_vault,
             commands::confirm_recovery_key,

@@ -111,6 +111,10 @@ pub struct FileRecord {
     pub rel_path: String,
     pub state: String,
     pub version: u64,
+    pub size: Option<i64>,
+    pub legal_hold: bool,
+    pub deleted_at: Option<i64>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,6 +428,12 @@ impl DbRuntime {
         query_files(conn)
     }
 
+    pub fn list_trash_files(&self) -> Result<Vec<FileRecord>, DbError> {
+        let guard = self.0.lock().map_err(|_| DbError::LockUnavailable)?;
+        let conn = guard.conn.as_ref().ok_or(DbError::LockUnavailable)?;
+        query_trash_files(conn)
+    }
+
     pub fn with_conn<F, R>(&self, f: F) -> Result<R, DbError>
     where
         F: FnOnce(&Connection) -> Result<R, DbError>,
@@ -673,15 +683,35 @@ pub fn query_sync_status(conn: &Connection) -> Result<SyncStatusRecord, DbError>
 }
 
 pub fn query_files(conn: &Connection) -> Result<Vec<FileRecord>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT rel_path, state, version FROM files WHERE deleted_at IS NULL ORDER BY rel_path ASC",
-    )?;
+    query_file_records(
+        conn,
+        "SELECT rel_path, state, version, size, legal_hold, deleted_at, updated_at
+         FROM files WHERE deleted_at IS NULL ORDER BY rel_path ASC",
+    )
+}
+
+pub fn query_trash_files(conn: &Connection) -> Result<Vec<FileRecord>, DbError> {
+    query_file_records(
+        conn,
+        "SELECT rel_path, state, version, size, legal_hold, deleted_at, updated_at
+         FROM files WHERE deleted_at IS NOT NULL
+         ORDER BY COALESCE(deleted_at, updated_at) DESC, rel_path ASC",
+    )
+}
+
+fn query_file_records(conn: &Connection, sql: &str) -> Result<Vec<FileRecord>, DbError> {
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |row| {
         let version: i64 = row.get(2)?;
+        let legal_hold: i64 = row.get(4)?;
         Ok(FileRecord {
             rel_path: row.get(0)?,
             state: row.get(1)?,
             version: version.max(0) as u64,
+            size: row.get(3)?,
+            legal_hold: legal_hold != 0,
+            deleted_at: row.get(5)?,
+            updated_at: row.get(6)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -969,8 +999,8 @@ fn decode_hex_key(hex: &str) -> Result<Zeroizing<[u8; 32]>, DbError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        open_or_create, query_files, query_sync_status, CredentialManagerDbKeyStore, DbKeyStore,
-        DbOpenState, DbRuntime, DB_KEY_SERVICE,
+        open_or_create, query_files, query_sync_status, query_trash_files,
+        CredentialManagerDbKeyStore, DbKeyStore, DbOpenState, DbRuntime, DB_KEY_SERVICE,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
@@ -1095,6 +1125,38 @@ mod tests {
         fn backend_name(&self) -> &'static str {
             "test persistent backend"
         }
+    }
+
+    #[test]
+    fn file_queries_split_active_and_trash_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = open_or_create(&dir.path().join("vault.db"), &[0x33u8; 32]).expect("open db");
+        conn.execute(
+            "INSERT INTO files (rel_path, version, state, size, legal_hold, updated_at)
+             VALUES ('active/doc.txt', 3, 'synced', 128, 1, 500)",
+            [],
+        )
+        .expect("insert active");
+        conn.execute(
+            "INSERT INTO files (rel_path, version, state, size, legal_hold, deleted_at, updated_at)
+             VALUES ('old/note.txt', 2, 'soft_deleted', 64, 0, 300, 400)",
+            [],
+        )
+        .expect("insert trash");
+
+        let active = query_files(&conn).expect("active files");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].rel_path, "active/doc.txt");
+        assert_eq!(active[0].size, Some(128));
+        assert!(active[0].legal_hold);
+        assert!(active[0].deleted_at.is_none());
+
+        let trash = query_trash_files(&conn).expect("trash files");
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].rel_path, "old/note.txt");
+        assert_eq!(trash[0].size, Some(64));
+        assert!(!trash[0].legal_hold);
+        assert_eq!(trash[0].deleted_at, Some(300));
     }
 
     #[test]
