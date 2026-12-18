@@ -135,7 +135,7 @@ pub fn soft_delete_file(
     audit_key: &[u8; 32],
 ) -> Result<(), RetentionError> {
     let changed = conn.execute(
-        "UPDATE files SET state = 'deleted', deleted_at = ?1, updated_at = ?1 WHERE rel_path = ?2",
+        "UPDATE files SET state = 'soft_deleted', deleted_at = ?1, updated_at = ?1 WHERE rel_path = ?2",
         params![now, rel_path],
     )?;
     if changed == 0 {

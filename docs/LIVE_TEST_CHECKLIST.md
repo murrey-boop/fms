@@ -122,9 +122,17 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
       sharing-violation retries behave as expected.
 - [ ] Confirm Credential Manager stores tokens/keys successfully (including
       after refresh-token rotation) and that secrets over ~2.5 KB are split.
-- [ ] Confirm local deletes move to the Windows Recycle Bin and can be restored
-      from it; if the Recycle Bin is unavailable, confirm the app-managed
-      `.vault-trash` fallback retains the deleted copy.
+- [ ] Delete a synced file from the local sync folder in Explorer: it lands in
+      the Windows Recycle Bin, and `Sync now` trashes its remote object. Restore
+      it from the Recycle Bin and run `Sync now` again: it must reappear in the
+      app and upload as a new version.
+- [ ] Remove a remote `data/*.vault` object in Google Drive and run `Sync now`:
+      the local copy moves to the Windows Recycle Bin (fallback
+      `%LOCALAPPDATA%\com.murrey.vault-sync\trash` if the Recycle Bin is
+      unavailable). Restoring it and syncing must re-upload it.
+- [ ] Note: the app's file-list **Trash** button is the retention soft-delete;
+      it hides the row without touching the local file or the Windows Recycle
+      Bin.
 - [ ] Confirm NTFS file-index rename detection on a real NTFS volume: rename a
       file while the app is closed, rename a folder, perform a case-only rename,
       and edit-plus-rename. Each rename must keep one tracked row (same id and

@@ -44,9 +44,13 @@ acceptance requires a Windows VM run (see `docs/LIVE_TEST_CHECKLIST.md`):
 - Start-with-Windows autostart enable/disable and single-instance focus
   behavior.
 - Unsigned MSI/NSIS installer build and installation.
-- Recycle Bin integration: local deletes use the `trash` crate to move files to
-  the OS Recycle Bin (fallback to the app-managed `.vault-trash` staging folder
-  if the platform trash is unavailable). Verify placement and recovery in the
+- Recycle Bin integration: local sync deletes go through the OS (Explorer moves
+  them to Recycle Bin) and remote deletes move remaining local copies with the
+  `trash` crate to the OS Recycle Bin (fallback
+  `%LOCALAPPDATA%\com.murrey.vault-sync\trash` if the platform trash is
+  unavailable). Restoring a file from the Recycle Bin makes the next sync
+  re-upload it. The app's **Trash** button is a separate retention soft-delete
+  that does not use the OS Recycle Bin. Verify placement and recovery in the
   Windows Recycle Bin on the Windows VM; the fallback path is unit-tested on
   Linux.
 - NTFS file-index rename detection uses `volume_serial_number` + `file_index`

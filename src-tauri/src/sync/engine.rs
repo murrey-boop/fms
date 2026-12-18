@@ -785,9 +785,15 @@ fn classify_pair(
 
     let local_change = match local {
         Some(entry) => {
-            // A dirty row (for example a rename whose upload has not completed)
-            // must be re-uploaded even if the content hash still matches.
-            if tracked.state != "dirty" && tracked.base_hash.as_deref() == Some(entry.hash.as_str())
+            // A row left in `deleted` state by the sync engine (OS local delete
+            // or remote-delete trash) that now has a local file again means the
+            // user restored or recreated it; re-upload it as a new version.
+            // App-level soft deletes use `soft_deleted` so they stay hidden
+            // while their local copy is unchanged.
+            if tracked.state == "deleted" {
+                LocalChange::Changed
+            } else if tracked.state != "dirty"
+                && tracked.base_hash.as_deref() == Some(entry.hash.as_str())
             {
                 LocalChange::Unchanged
             } else {
@@ -1345,6 +1351,184 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restored_local_file_is_reuploaded_after_local_delete() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = LocalVaultTrash::new(dir.path().join("Trash"));
+        let clock = FixedClock(5_000);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("alpha.txt"), b"restore-me").expect("write");
+
+        let initial = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions {
+                    allow_mass_delete: true,
+                },
+            },
+        )
+        .await
+        .expect("initial sync");
+        assert_eq!(initial.uploaded, 1);
+        let before = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|file| file.rel_path == "alpha.txt")
+            .expect("alpha tracked");
+        let old_remote_id = before.remote_id.clone().expect("remote id");
+
+        std::fs::remove_file(root.join("alpha.txt")).expect("delete local");
+        let deleted = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions {
+                    allow_mass_delete: true,
+                },
+            },
+        )
+        .await
+        .expect("delete sync");
+        assert_eq!(deleted.soft_deleted_remote, 1);
+        assert!(drive
+            .trashed
+            .lock()
+            .expect("trashed")
+            .contains(&old_remote_id));
+
+        std::fs::write(root.join("alpha.txt"), b"restore-me").expect("restore local");
+        let restored = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions {
+                    allow_mass_delete: true,
+                },
+            },
+        )
+        .await
+        .expect("restore sync");
+        assert_eq!(restored.uploaded, 1);
+        assert_eq!(restored.trashed_local, 0);
+        assert_eq!(restored.soft_deleted_remote, 0);
+
+        let tracked = db.with_conn(db::list_tracked_files).expect("tracked");
+        assert_eq!(tracked.len(), 1);
+        let after = &tracked[0];
+        assert_eq!(after.state, "synced");
+        assert!(after.deleted_at.is_none());
+        assert_eq!(after.version, before.version + 1);
+        assert_ne!(after.remote_id.as_deref(), Some(old_remote_id.as_str()));
+
+        let new_remote_id = after.remote_id.clone().expect("new remote id");
+        let ciphertext = drive.download(&new_remote_id).await.expect("download");
+        let decrypted =
+            crypto::decrypt_file(&key, &crypto::EncryptedVaultFile { bytes: ciphertext })
+                .expect("decrypt");
+        assert_eq!(decrypted.plaintext, b"restore-me");
+
+        let steady = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions {
+                    allow_mass_delete: true,
+                },
+            },
+        )
+        .await
+        .expect("steady sync");
+        assert_eq!(steady.uploaded, 0);
+        assert_eq!(steady.trashed_local, 0);
+    }
+
+    #[tokio::test]
+    async fn soft_deleted_file_is_not_resurrected_by_unchanged_local_copy() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = LocalVaultTrash::new(dir.path().join("Trash"));
+        let clock = FixedClock(5_500);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("alpha.txt"), b"soft-delete").expect("write");
+
+        run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("initial sync");
+
+        let audit_key = [0x55u8; 32];
+        db.with_conn(|conn| {
+            crate::retention::soft_delete_file(conn, "alpha.txt", 5_600, "admin", &audit_key)
+                .map_err(|error| db::DbError::Integrity(error.to_string()))
+        })
+        .expect("soft delete");
+
+        let after_soft_delete = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("sync after soft delete");
+        assert_eq!(after_soft_delete.uploaded, 0);
+        assert_eq!(after_soft_delete.trashed_local, 0);
+
+        let tracked = db.with_conn(db::list_tracked_files).expect("tracked");
+        let row = tracked
+            .iter()
+            .find(|file| file.rel_path == "alpha.txt")
+            .expect("tracked row");
+        assert_eq!(row.state, "soft_deleted");
+        assert!(row.deleted_at.is_some());
+        assert!(root.join("alpha.txt").exists());
+    }
+
+    #[tokio::test]
     async fn scenario_matrix_handles_upload_download_conflict_and_deletes() {
         let (dir, db, key, drive) = setup_env();
         let root = dir.path().join("MyFiles");
@@ -1482,6 +1666,36 @@ mod tests {
         .expect("sync 4");
         assert_eq!(r4.trashed_local, 1);
         assert!(!root.join("beta.txt").exists());
+
+        // 5. User restores the locally trashed copy -> re-upload as a new version
+        std::fs::write(root.join("beta.txt"), b"remote-v1").expect("restore beta");
+        let r5 = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions {
+                    allow_mass_delete: true,
+                },
+            },
+        )
+        .await
+        .expect("sync 5");
+        assert_eq!(r5.uploaded, 1);
+        assert_eq!(r5.trashed_local, 0);
+        let beta_restored = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|f| f.rel_path == "beta.txt")
+            .expect("restored beta tracked");
+        assert_eq!(beta_restored.state, "synced");
+        assert!(beta_restored.deleted_at.is_none());
     }
 
     #[derive(Default)]

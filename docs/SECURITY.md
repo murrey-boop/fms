@@ -74,11 +74,14 @@ This document tracks implementation decisions from the project brief security mo
   - Conflicts preserve both versions
     (`name (conflict PCNAME YYYY-MM-DD).ext`).
   - Remote deletes move local files through the `TrashHandler` into the OS
-    Recycle Bin / Trash via the `trash` crate, with an app-managed local staging
-    folder (`.vault-trash`) as a deterministic fallback; undecryptable or
+    Recycle Bin / Trash via the `trash` crate, with an app-managed staging
+    folder (`%LOCALAPPDATA%\com.murrey.vault-sync\trash` on Windows) as a
+    deterministic fallback; undecryptable or
     hash-mismatched ciphertext is quarantined only in app-managed storage, never
     the OS Recycle Bin. Mass-delete guard pauses runs deleting `>20` files or
-    `>30%` of tracked files.
+    `>30%` of tracked files. Restoring a locally deleted/trashed file from the
+    Recycle Bin makes the next sync re-upload it as a new version; the app's
+    retention soft-delete (`soft_deleted`) leaves an unchanged local copy alone.
   - Local file identity is persisted (`volume_serial_number` + `file_index` on
     Windows via `GetFileInformationByHandle`, `dev` + `ino` on Unix) so renames
     are detected and preserve the tracked row, version history, and remote

@@ -1047,7 +1047,7 @@ mod tests {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .expect("notes row");
-            assert_eq!(state, "deleted");
+            assert_eq!(state, "soft_deleted");
             assert!(deleted_at.is_some());
             assert_eq!(legal_hold, 0);
             let held: i64 = conn
