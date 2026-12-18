@@ -253,6 +253,7 @@ impl TokenStore for CredentialManagerTokenStore {
 
 pub struct GoogleOAuthClient {
     client_id: String,
+    client_secret: Option<Zeroizing<String>>,
     http: Client,
     refresh_lock: tokio::sync::Mutex<()>,
 }
@@ -263,8 +264,18 @@ impl GoogleOAuthClient {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .ok_or(AuthError::MissingClientId)?;
+        // Google requires the Desktop app client secret on the token endpoint
+        // (the authorization-code exchange and refresh). Google documents this
+        // value as non-confidential for installed apps; it is still never sent
+        // in the authorization URL, logged, or exposed to the frontend.
+        let client_secret = std::env::var("VAULT_SYNC_GOOGLE_CLIENT_SECRET")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(Zeroizing::new);
         Ok(Self {
             client_id,
+            client_secret,
             http: Client::new(),
             refresh_lock: tokio::sync::Mutex::new(()),
         })
@@ -273,9 +284,53 @@ impl GoogleOAuthClient {
     pub fn new(client_id: impl Into<String>) -> Self {
         Self {
             client_id: client_id.into(),
+            client_secret: None,
             http: Client::new(),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn with_client_secret(
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) -> Self {
+        Self {
+            client_id: client_id.into(),
+            client_secret: Some(Zeroizing::new(client_secret.into())),
+            http: Client::new(),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn authorization_code_form<'a>(
+        &'a self,
+        code: &'a str,
+        redirect_uri: &'a str,
+        verifier: &'a str,
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut form = vec![
+            ("client_id", self.client_id.as_str()),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", redirect_uri),
+        ];
+        if let Some(secret) = self.client_secret.as_ref() {
+            form.push(("client_secret", secret.as_str()));
+        }
+        form
+    }
+
+    fn refresh_form<'a>(&'a self, refresh_token: &'a str) -> Vec<(&'a str, &'a str)> {
+        let mut form = vec![
+            ("client_id", self.client_id.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ];
+        if let Some(secret) = self.client_secret.as_ref() {
+            form.push(("client_secret", secret.as_str()));
+        }
+        form
     }
 
     pub async fn authorize(
@@ -332,33 +387,15 @@ impl GoogleOAuthClient {
         redirect_uri: &str,
         verifier: &str,
     ) -> Result<OAuthTokens, AuthError> {
-        let response = self
-            .http
-            .post(GOOGLE_TOKEN_URL)
-            .form(&[
-                ("client_id", self.client_id.as_str()),
-                ("code", code),
-                ("code_verifier", verifier),
-                ("grant_type", "authorization_code"),
-                ("redirect_uri", redirect_uri),
-            ])
-            .send()
-            .await?;
+        let form = self.authorization_code_form(code, redirect_uri, verifier);
+        let response = self.http.post(GOOGLE_TOKEN_URL).form(&form).send().await?;
         let response = ensure_token_success(response).await?;
         parse_token_response(response.json::<TokenResponse>().await?)
     }
 
     async fn refresh(&self, refresh_token: &str) -> Result<OAuthTokens, AuthError> {
-        let response = self
-            .http
-            .post(GOOGLE_TOKEN_URL)
-            .form(&[
-                ("client_id", self.client_id.as_str()),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token),
-            ])
-            .send()
-            .await?;
+        let form = self.refresh_form(refresh_token);
+        let response = self.http.post(GOOGLE_TOKEN_URL).form(&form).send().await?;
         let response = ensure_token_success(response).await?;
         let mut tokens = parse_token_response(response.json::<TokenResponse>().await?)?;
         if tokens.refresh_token.is_none() {
@@ -734,6 +771,33 @@ mod tests {
         assert!(query.contains(&("code_challenge_method".into(), "S256".into())));
         assert!(query.contains(&("code_challenge".into(), challenge.into())));
         assert!(query.iter().all(|(name, _)| name != "client_secret"));
+    }
+
+    #[test]
+    fn token_forms_include_desktop_client_secret_only_when_configured() {
+        let with_secret =
+            GoogleOAuthClient::with_client_secret("public-client-id", "desktop-secret");
+        let exchange = with_secret.authorization_code_form(
+            "auth-code",
+            "http://127.0.0.1:49152/oauth2callback",
+            "pkce-verifier",
+        );
+        assert!(exchange.contains(&("client_secret", "desktop-secret")));
+        assert!(with_secret
+            .refresh_form("refresh-token")
+            .contains(&("client_secret", "desktop-secret")));
+
+        let without_secret = GoogleOAuthClient::new("public-client-id");
+        let exchange = without_secret.authorization_code_form(
+            "auth-code",
+            "http://127.0.0.1:49152/oauth2callback",
+            "pkce-verifier",
+        );
+        assert!(exchange.iter().all(|(name, _)| *name != "client_secret"));
+        assert!(without_secret
+            .refresh_form("refresh-token")
+            .iter()
+            .all(|(name, _)| *name != "client_secret"));
     }
 
     #[test]

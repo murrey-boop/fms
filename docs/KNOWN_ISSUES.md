@@ -19,8 +19,9 @@ around WebKitGTK scale-factor queries on unrealised widgets.
 
 Automated tests use a mock `DriveApi` and a fake/in-memory OAuth token store.
 Interactive sign-in with a real Google OAuth Desktop client
-(`VAULT_SYNC_GOOGLE_CLIENT_ID`) and a real Google Drive account is covered by
-`docs/LIVE_TEST_CHECKLIST.md` and must be run manually. Remember that Google
+(`VAULT_SYNC_GOOGLE_CLIENT_ID` and `VAULT_SYNC_GOOGLE_CLIENT_SECRET`) and a
+real Google Drive account is covered by `docs/LIVE_TEST_CHECKLIST.md` and must
+be run manually. Remember that Google
 expires refresh tokens after 7 days while the OAuth consent screen is in
 **Testing** status; publish to **In production** for durable tokens.
 

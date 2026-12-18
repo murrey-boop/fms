@@ -10,11 +10,17 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
 - [ ] Configure the OAuth consent screen. For long-lived refresh tokens set the
       app publishing status to **In production**. While the app is in
       **Testing**, Google expires refresh tokens after 7 days.
-- [ ] Launch with the client ID (it is public configuration, not a secret):
+- [ ] Launch with the client ID and secret (both are public app configuration
+      for installed apps, not user secrets):
 
   ```bash
-  VAULT_SYNC_GOOGLE_CLIENT_ID="your-desktop-client-id" npm run tauri dev
+  VAULT_SYNC_GOOGLE_CLIENT_ID="your-desktop-client-id" \
+  VAULT_SYNC_GOOGLE_CLIENT_SECRET="your-desktop-client-secret" \
+  npm run tauri dev
   ```
+
+  If the secret is missing, Google rejects the token exchange with
+  `HTTP 400, error: invalid_request`.
 
 ## 1. First launch, vault creation, passphrase policy
 

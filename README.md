@@ -25,7 +25,8 @@ Phases 1–7 and the follow-up hardening phases A–E are implemented:
 - Compliance and privacy documentation (`docs/COMPLIANCE.md`, `docs/PRIVACY_NOTICE.md`)
 
 Real-account acceptance testing requires a Google OAuth Desktop client ID
-(`VAULT_SYNC_GOOGLE_CLIENT_ID`) and is tracked in
+(`VAULT_SYNC_GOOGLE_CLIENT_ID`) and Desktop client secret
+(`VAULT_SYNC_GOOGLE_CLIENT_SECRET`) and is tracked in
 [docs/LIVE_TEST_CHECKLIST.md](docs/LIVE_TEST_CHECKLIST.md).
 
 ## Recovery limits
@@ -51,19 +52,24 @@ npm run build
 npm run tauri dev
 ```
 
-For Google Drive testing, configure a Google OAuth **Desktop app** client ID in
-the shell that launches the app:
+For Google Drive testing, configure a Google OAuth **Desktop app** client ID and
+secret in the shell that launches the app:
 
 ```bash
-VAULT_SYNC_GOOGLE_CLIENT_ID="your-desktop-client-id" npm run tauri dev
+VAULT_SYNC_GOOGLE_CLIENT_ID="your-desktop-client-id" \
+VAULT_SYNC_GOOGLE_CLIENT_SECRET="your-desktop-client-secret" \
+npm run tauri dev
 ```
 
-The client ID is public application configuration, not a client secret. Tokens
-and the local SQLCipher database key are stored in the OS credential store and
-are never returned to the frontend. The app requests only the `drive.file`
-scope. During OAuth consent-screen testing, Google refresh tokens may expire
-after seven days; set the OAuth app to **In production** for durable refresh
-tokens.
+The client ID is public application configuration. Google also issues a client
+secret for **Desktop app** clients and requires it on the token endpoint;
+Google documents this value as non-confidential for installed apps. Vault Sync
+sends it only to Google's token endpoint (authorization-code exchange and
+refresh), never in the browser authorization URL, logs, or frontend. Tokens and
+the local SQLCipher database key are stored in the OS credential store and are
+never returned to the frontend. The app requests only the `drive.file` scope.
+During OAuth consent-screen testing, Google refresh tokens may expire after
+seven days; set the OAuth app to **In production** for durable refresh tokens.
 
 The database key requires persistent OS credential storage: Linux uses Secret
 Service (for example GNOME Keyring or KWallet), Windows uses Windows Credential

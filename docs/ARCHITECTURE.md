@@ -168,5 +168,8 @@ removed, the next user must sign in and restore from Drive.
      retention scheduler tests, and updated docs.
 
 The OAuth client ID is supplied by `VAULT_SYNC_GOOGLE_CLIENT_ID`. It is public
-configuration, not a secret. Live Google-account acceptance testing remains a
-manual setup step tracked in `docs/LIVE_TEST_CHECKLIST.md`.
+configuration, not a secret. The Desktop app client secret is supplied by
+`VAULT_SYNC_GOOGLE_CLIENT_SECRET` and is sent only to Google's token endpoint
+(exchange and refresh); Google documents it as non-confidential for installed
+apps. Live Google-account acceptance testing remains a manual setup step
+tracked in `docs/LIVE_TEST_CHECKLIST.md`.
