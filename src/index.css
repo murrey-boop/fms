@@ -89,7 +89,7 @@
   --color-sidebar-border: var(--sidebar-border);
   --radius-lg: var(--radius);
   --font-sans: "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, -apple-system,
-    blinkmacsystemfont, sans-serif;
+    BlinkMacSystemFont, sans-serif;
   --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia,
     ui-serif, serif;
   --font-mono: "Cascadia Mono", "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono",

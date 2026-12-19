@@ -4,10 +4,28 @@ This is the manual acceptance script for a real Google account and a clean
 Windows VM. Run the automated suites first (`cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test`, `npm run build`).
 
+## Current verification status (2026-12-19)
+
+- Automated validation passes on the current tree: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test` (including upload
+  and new-remote-object version history/conflict tests), and `npm run build`.
+- The redesigned "editorial vault ledger" frontend was visually checked in
+  Chromium in dark, light, mobile, modal, locked-vault, and onboarding states
+  with no console errors.
+- The Windows VM acceptance pass confirmed the items marked `[x]` below:
+  unsigned MSI/NSIS installation, Google Desktop OAuth sign-in/refresh and
+  opaque Drive ciphertext, BitLocker warning behavior, Start with Windows,
+  single-instance focus, `\\?\` long paths, Recycle Bin delete/restore
+  re-upload, NTFS rename detection, backup snapshots, and `verify_vault`.
+- Items left unchecked still require a live account/VM pass. The sync engine
+  now populates `file_versions` on upload/download and maps new Drive objects
+  by stable object UUID, so version history and real Drive conflicts can be
+  exercised by the checklist items below.
+
 ## 0. Google OAuth app setup
 
 - [ ] Create a Google Cloud project and an OAuth **Desktop app** client ID.
-- [ ] Configure the OAuth consent screen. For long-lived refresh tokens set the
+- [x] Configure the OAuth consent screen. For long-lived refresh tokens set the
       app publishing status to **In production**. While the app is in
       **Testing**, Google expires refresh tokens after 7 days.
 - [ ] Launch with the client ID and secret (both are public app configuration
@@ -48,13 +66,13 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
 
 ## 3. Google Drive sign-in and sync
 
-- [ ] Connect Google Drive; consent screen requests only `drive.file`.
-- [ ] Sign-in succeeds through the loopback PKCE callback; auth state becomes
+- [x] Connect Google Drive; consent screen requests only `drive.file`.
+- [x] Sign-in succeeds through the loopback PKCE callback; auth state becomes
       `authorized`.
-- [ ] Create a `VaultSync` folder in Drive.
-- [ ] Pick the local sync folder with the native picker (defaults to an
+- [x] Create a `VaultSync` folder in Drive.
+- [x] Pick the local sync folder with the native picker (defaults to an
       absolute path under Documents).
-- [ ] Sync a few files; verify Drive contains only opaque `<uuid>.vault`
+- [x] Sync a few files; verify Drive contains only opaque `<uuid>.vault`
       objects and `vault.keys.json` / encrypted meta segments — no plaintext
       names or contents.
 - [ ] Modify a file and sync; verify the new version uploads and version history
@@ -90,15 +108,15 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
 
 ## 7. Safety and onboarding hardening
 
-- [ ] On a non-BitLocker volume, the disk-encryption notice warns; on a
+- [x] On a non-BitLocker volume, the disk-encryption notice warns; on a
       BitLocker-protected volume it reports protected; when detection cannot
       determine, it says so without alarming.
 - [ ] Sign out / idle lock with Kiosk / shared-PC mode enabled: vault locks,
       OAuth tokens and the cached DB key are removed from keyring, and the UI
       offers to remove the local plaintext cache.
-- [ ] Enable "Start with Windows"; sign out and back in and confirm Vault Sync
+- [x] Enable "Start with Windows"; sign out and back in and confirm Vault Sync
       launches automatically; disable it and confirm it no longer does.
-- [ ] Launch the app twice: the single-instance plugin focuses the existing
+- [x] Launch the app twice: the single-instance plugin focuses the existing
       window instead of opening a second process.
 
 ## 8. Audit, retention, legal hold
@@ -117,12 +135,13 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
 
 ## 9. Windows packaging
 
-- [ ] Build the unsigned MSI/NSIS installer in CI and install on the VM.
-- [ ] Confirm reserved names (`CON.txt` etc.), long paths (`\\?\`), and
-      sharing-violation retries behave as expected.
+- [x] Build the unsigned MSI/NSIS installer in CI and install on the VM.
+- [x] Confirm `\\?\` extended-length paths behave as expected.
+- [ ] Confirm reserved names (`CON.txt` etc.) and sharing-violation retries
+      behave as expected.
 - [ ] Confirm Credential Manager stores tokens/keys successfully (including
       after refresh-token rotation) and that secrets over ~2.5 KB are split.
-- [ ] Delete a synced file from the local sync folder in Explorer: it lands in
+- [x] Delete a synced file from the local sync folder in Explorer: it lands in
       the Windows Recycle Bin, and `Sync now` trashes its remote object. Restore
       it from the Recycle Bin and run `Sync now` again: it must reappear in the
       app and upload as a new version.
@@ -130,10 +149,10 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
       the local copy moves to the Windows Recycle Bin (fallback
       `%LOCALAPPDATA%\com.murrey.vault-sync\trash` if the Recycle Bin is
       unavailable). Restoring it and syncing must re-upload it.
-- [ ] Note: the app's file-list **Trash** button is the retention soft-delete;
+- [x] Note: the app's file-list **Trash** button is the retention soft-delete;
       it hides the row without touching the local file or the Windows Recycle
       Bin.
-- [ ] Confirm NTFS file-index rename detection on a real NTFS volume: rename a
+- [x] Confirm NTFS file-index rename detection on a real NTFS volume: rename a
       file while the app is closed, rename a folder, perform a case-only rename,
       and edit-plus-rename. Each rename must keep one tracked row (same id and
       version history), upload only the renamed content, trash the old remote

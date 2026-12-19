@@ -267,7 +267,8 @@ pub async fn permanent_delete_file<D: DriveApi>(
     if let Some(rid) = remote_id.as_deref() {
         drive.trash(rid).await?;
     }
-    let mut stmt = conn.prepare("SELECT remote_id FROM file_versions WHERE file_id = ?1")?;
+    let mut stmt = conn
+        .prepare("SELECT remote_id FROM file_versions WHERE file_id = ?1 AND pruned_at IS NULL")?;
     let version_remotes: Vec<Option<String>> = stmt
         .query_map([file_id], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -466,8 +467,9 @@ async fn purge_expired_trash_runtime<D: DriveApi>(
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let mut ids: Vec<String> = remote_id.into_iter().collect();
-                let mut stmt =
-                    conn.prepare("SELECT remote_id FROM file_versions WHERE file_id = ?1")?;
+                let mut stmt = conn.prepare(
+                    "SELECT remote_id FROM file_versions WHERE file_id = ?1 AND pruned_at IS NULL",
+                )?;
                 let version_ids = stmt
                     .query_map([file_id], |row| row.get::<_, Option<String>>(0))?
                     .collect::<Result<Vec<_>, _>>()?;

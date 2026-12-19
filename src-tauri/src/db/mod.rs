@@ -813,6 +813,34 @@ pub fn set_local_file_id(
     Ok(())
 }
 
+/// Preserves the currently tracked remote version in `file_versions` before the
+/// row is replaced by a newer upload or download. Deleted rows and rows whose
+/// remote object was already trashed are skipped, and an existing version row
+/// for `(file_id, version)` is never duplicated.
+pub fn record_current_version(
+    conn: &Connection,
+    rel_path: &str,
+    superseded_by_remote_id: Option<&str>,
+    now: i64,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO file_versions (file_id, version, remote_id, object_uuid, plaintext_hash, created_at)
+         SELECT id, version, remote_id, object_uuid, base_hash, ?2
+         FROM files
+         WHERE rel_path = ?1
+           AND remote_id IS NOT NULL
+           AND state != 'deleted'
+           AND deleted_at IS NULL
+           AND (?3 IS NULL OR remote_id != ?3)
+           AND NOT EXISTS (
+             SELECT 1 FROM file_versions fv
+             WHERE fv.file_id = files.id AND fv.version = files.version
+           )",
+        rusqlite::params![rel_path, now, superseded_by_remote_id],
+    )?;
+    Ok(())
+}
+
 /// Updates a tracked file's relative path in place, preserving its row id,
 /// version history, legal-hold flag, and remote mapping. The row is marked
 /// `dirty` so a rename that fails before its upload begins is retried on the

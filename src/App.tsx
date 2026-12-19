@@ -876,6 +876,7 @@ function App() {
             holdPrefix={holdPrefix}
             kioskMode={kioskMode}
             kioskRemoveCache={kioskRemoveCache}
+            trash={trash}
             newPassphrase={newPassphrase}
             newPassphraseConfirm={newPassphraseConfirm}
             onChangePassphrase={(event) => void handleChangePassphrase(event)}

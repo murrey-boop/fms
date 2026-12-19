@@ -102,6 +102,18 @@ struct PlannedSyncItem {
     action: SyncAction,
 }
 
+struct RemoteScan {
+    by_id: HashMap<String, RemoteChangeEntry>,
+    order: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UploadVersion {
+    object_uuid: Uuid,
+    version: u64,
+    preserve_previous: bool,
+}
+
 pub async fn run_sync_once<D: DriveApi>(
     db: &DbRuntime,
     drive: &D,
@@ -128,7 +140,7 @@ pub async fn run_sync_once<D: DriveApi>(
 
     let local_files = scan_local_tree(ctx.local_root)?;
     let mut tracked_files = db.with_conn(db::list_tracked_files)?;
-    let remote_changes = fetch_remote_changes(db, drive).await?;
+    let remote_scan = fetch_remote_changes(db, drive).await?;
 
     // Detect local renames by file identity and update the in-memory tracked
     // view before planning. The database mutation is deferred until after the
@@ -160,17 +172,55 @@ pub async fn run_sync_once<D: DriveApi>(
         .filter_map(|f| f.remote_id.clone().map(|rid| (rid, f.clone())))
         .collect();
 
+    // A real Drive upload creates a new file object with the same stable
+    // object UUID in its name rather than mutating the previous object in
+    // place. Map those remote objects back to the tracked row so they go
+    // through the normal download/conflict matrix instead of being mistaken
+    // for brand-new files.
+    let tracked_path_by_uuid = unique_tracked_paths_by_uuid(&tracked_files);
+    let mut remote_overrides: HashMap<String, RemoteChangeEntry> = HashMap::new();
+    for remote_id in &remote_scan.order {
+        let Some(change) = remote_scan.by_id.get(remote_id) else {
+            continue;
+        };
+        if tracked_by_remote.contains_key(remote_id) || change.removed_or_trashed {
+            continue;
+        }
+        let Some(obj) = &change.object else {
+            continue;
+        };
+        let Some(uuid) = obj.name.strip_suffix(".vault") else {
+            continue;
+        };
+        let Some(rel_path) = tracked_path_by_uuid.get(uuid) else {
+            continue;
+        };
+        // Drive changes are returned in mutation order. If several new
+        // objects for the same vault file arrived while this PC was offline,
+        // the last one is the newest and must win.
+        remote_overrides.insert(rel_path.clone(), change.clone());
+    }
+
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     all_paths.extend(local_files.keys().cloned());
     all_paths.extend(tracked_by_path.keys().cloned());
 
     // Include newly discovered remote objects not yet tracked locally.
     let mut untracked_remote: Vec<DriveObject> = Vec::new();
-    for (remote_id, change) in &remote_changes {
+    for remote_id in &remote_scan.order {
+        let Some(change) = remote_scan.by_id.get(remote_id) else {
+            continue;
+        };
         if !tracked_by_remote.contains_key(remote_id) && !change.removed_or_trashed {
             if let Some(obj) = &change.object {
                 if obj.name.ends_with(".vault") {
-                    untracked_remote.push(obj.clone());
+                    let known_uuid = obj
+                        .name
+                        .strip_suffix(".vault")
+                        .is_some_and(|uuid| tracked_path_by_uuid.contains_key(uuid));
+                    if !known_uuid {
+                        untracked_remote.push(obj.clone());
+                    }
                 }
             }
         }
@@ -186,8 +236,9 @@ pub async fn run_sync_once<D: DriveApi>(
         let remote = tracked
             .as_ref()
             .and_then(|t| t.remote_id.as_ref())
-            .and_then(|rid| remote_changes.get(rid))
-            .cloned();
+            .and_then(|rid| remote_scan.by_id.get(rid))
+            .cloned()
+            .or_else(|| remote_overrides.get(&rel_path).cloned());
 
         let (local_state, remote_state, same_hash) =
             classify_pair(tracked.as_ref(), local.as_ref(), remote.as_ref());
@@ -240,10 +291,17 @@ pub async fn run_sync_once<D: DriveApi>(
         let tracked = item.tracked;
         let local = item.local;
         let remote = item.remote;
-        match item.action {
+        let action = item.action;
+        match action {
             SyncAction::NoOp => {}
             SyncAction::Upload | SyncAction::ReuploadOverRemoteDelete => {
                 if let Some(local_entry) = local {
+                    let is_plain_upload = matches!(action, SyncAction::Upload);
+                    let preserve_previous = is_plain_upload
+                        && !renamed_paths.contains(&rel_path)
+                        && tracked.as_ref().is_some_and(|t| {
+                            t.deleted_at.is_none() && t.state != "deleted" && t.remote_id.is_some()
+                        });
                     let object_uuid = tracked
                         .as_ref()
                         .and_then(|t| t.object_uuid.as_deref())
@@ -257,8 +315,11 @@ pub async fn run_sync_once<D: DriveApi>(
                         ctx,
                         &rel_path,
                         &local_entry,
-                        object_uuid,
-                        next_version,
+                        UploadVersion {
+                            object_uuid,
+                            version: next_version,
+                            preserve_previous,
+                        },
                     )
                     .await?;
                     if renamed_paths.contains(&rel_path) {
@@ -339,8 +400,11 @@ pub async fn run_sync_once<D: DriveApi>(
                         ctx,
                         &conflict_rel,
                         &conflict_entry,
-                        Uuid::new_v4(),
-                        1,
+                        UploadVersion {
+                            object_uuid: Uuid::new_v4(),
+                            version: 1,
+                            preserve_previous: false,
+                        },
                     )
                     .await?;
                     report.conflicts.push(conflict_rel);
@@ -596,12 +660,19 @@ async fn upload_local_file<D: DriveApi>(
     ctx: &SyncContext<'_>,
     rel_path: &str,
     local: &LocalFileEntry,
-    object_uuid: Uuid,
-    version: u64,
+    upload: UploadVersion,
 ) -> Result<DriveObject, SyncError> {
+    let UploadVersion {
+        object_uuid,
+        version,
+        preserve_previous,
+    } = upload;
     let now = ctx.clock.now_unix();
     let op_id = Uuid::new_v4().to_string();
     let file_id = db.with_conn(|conn| {
+        if preserve_previous {
+            db::record_current_version(conn, rel_path, None, now)?;
+        }
         let fid = db::upsert_tracked_file(
             conn,
             &UpsertTrackedFile {
@@ -706,6 +777,7 @@ async fn download_remote_file<D: DriveApi>(
     write_atomic_file(&target_path, &decrypted.plaintext)?;
     let file_id = path_identity(&target_path);
     db.with_conn(|conn| {
+        db::record_current_version(conn, rel_path, Some(&remote_obj.id), now)?;
         db::upsert_tracked_file(
             conn,
             &UpsertTrackedFile {
@@ -836,7 +908,7 @@ fn classify_pair(
 async fn fetch_remote_changes<D: DriveApi>(
     db: &DbRuntime,
     drive: &D,
-) -> Result<HashMap<String, RemoteChangeEntry>, SyncError> {
+) -> Result<RemoteScan, SyncError> {
     let mut token = match db.with_conn(|conn| db::get_sync_state(conn, "changes_page_token"))? {
         Some(tok) => tok,
         None => {
@@ -846,12 +918,14 @@ async fn fetch_remote_changes<D: DriveApi>(
         }
     };
 
-    let mut out = HashMap::new();
+    let mut by_id = HashMap::new();
+    let mut order = Vec::new();
     loop {
         let page = drive.list_changes(&token).await?;
         for ch in page.changes {
             let removed_or_trashed = ch.removed || ch.file.as_ref().is_some_and(|f| f.trashed);
-            out.insert(
+            order.push(ch.file_id.clone());
+            by_id.insert(
                 ch.file_id,
                 RemoteChangeEntry {
                     removed_or_trashed,
@@ -868,7 +942,31 @@ async fn fetch_remote_changes<D: DriveApi>(
             break;
         }
     }
-    Ok(out)
+    Ok(RemoteScan { by_id, order })
+}
+
+fn unique_tracked_paths_by_uuid(tracked_files: &[TrackedFile]) -> HashMap<String, String> {
+    let mut paths: HashMap<String, String> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    for tracked in tracked_files {
+        let Some(uuid) = tracked
+            .object_uuid
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if paths
+            .insert(uuid.to_string(), tracked.rel_path.clone())
+            .is_some()
+        {
+            ambiguous.insert(uuid.to_string());
+        }
+    }
+    for uuid in ambiguous {
+        paths.remove(&uuid);
+    }
+    paths
 }
 
 fn detect_local_renames(
@@ -1089,10 +1187,26 @@ mod tests {
             plaintext: &[u8],
             rev: &str,
         ) -> DriveObject {
+            self.push_encrypted_object_with_uuid(
+                key,
+                rel_path,
+                uuid::Uuid::new_v4(),
+                plaintext,
+                rev,
+            )
+        }
+
+        fn push_encrypted_object_with_uuid(
+            &self,
+            key: &[u8; 32],
+            rel_path: &str,
+            obj_uuid: uuid::Uuid,
+            plaintext: &[u8],
+            rev: &str,
+        ) -> DriveObject {
             let mut id_guard = self.next_id.lock().expect("id");
             *id_guard += 1;
             let id = format!("drive-{}", *id_guard);
-            let obj_uuid = uuid::Uuid::new_v4();
             let metadata = FileMetadata {
                 rel_path: rel_path.to_string(),
                 original_name: rel_path.rsplit('/').next().unwrap_or(rel_path).to_string(),
@@ -1466,6 +1580,293 @@ mod tests {
         .expect("steady sync");
         assert_eq!(steady.uploaded, 0);
         assert_eq!(steady.trashed_local, 0);
+    }
+
+    #[tokio::test]
+    async fn modified_file_records_prior_versions_for_upload_and_new_remote_object() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = LocalVaultTrash::new(dir.path().join("Trash"));
+        let clock = FixedClock(6_000);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("alpha.txt"), b"local-v1").expect("write");
+
+        let first = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("initial sync");
+        assert_eq!(first.uploaded, 1);
+
+        let before = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|file| file.rel_path == "alpha.txt")
+            .expect("alpha tracked");
+        let remote_v1 = before.remote_id.clone().expect("remote v1");
+        let object_uuid = before.object_uuid.clone().expect("object uuid");
+
+        std::fs::write(root.join("alpha.txt"), b"local-v2").expect("modify");
+        let second = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("upload v2");
+        assert_eq!(second.uploaded, 1);
+
+        let after_upload = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|file| file.rel_path == "alpha.txt")
+            .expect("alpha tracked");
+        assert_eq!(after_upload.version, before.version + 1);
+        let remote_v2 = after_upload.remote_id.clone().expect("remote v2");
+        assert_ne!(remote_v2, remote_v1);
+        assert!(!drive.trashed.lock().expect("trashed").contains(&remote_v1));
+
+        let versions = db
+            .with_conn(|conn| {
+                crate::retention::list_versions(conn, "alpha.txt")
+                    .map_err(|error| db::DbError::Integrity(error.to_string()))
+            })
+            .expect("versions");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, before.version);
+        assert_eq!(versions[0].remote_id.as_deref(), Some(remote_v1.as_str()));
+        assert!(versions[0].pruned_at.is_none());
+
+        // Real Drive uploads create a new file id with the same stable object
+        // UUID in the name; that must update the tracked row and preserve v2.
+        let remote_v3 = drive.push_encrypted_object_with_uuid(
+            &key,
+            "alpha.txt",
+            object_uuid.parse().expect("uuid"),
+            b"remote-v3",
+            "rev-v3",
+        );
+        let third = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("download v3");
+        assert_eq!(third.downloaded, 1);
+        assert_eq!(third.uploaded, 0);
+        assert_eq!(
+            std::fs::read(root.join("alpha.txt")).expect("read"),
+            b"remote-v3"
+        );
+
+        let after_download = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|file| file.rel_path == "alpha.txt")
+            .expect("alpha tracked");
+        assert_eq!(after_download.version, before.version + 2);
+        assert_eq!(
+            after_download.remote_id.as_deref(),
+            Some(remote_v3.id.as_str())
+        );
+        assert!(!drive.trashed.lock().expect("trashed").contains(&remote_v2));
+
+        let versions = db
+            .with_conn(|conn| {
+                crate::retention::list_versions(conn, "alpha.txt")
+                    .map_err(|error| db::DbError::Integrity(error.to_string()))
+            })
+            .expect("versions");
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, after_upload.version);
+        assert_eq!(versions[0].remote_id.as_deref(), Some(remote_v2.as_str()));
+        assert_eq!(versions[1].version, before.version);
+        assert_eq!(versions[1].remote_id.as_deref(), Some(remote_v1.as_str()));
+
+        // Multiple new objects for the same vault file can arrive while the PC
+        // is offline. Change order is mutation order, so the latest object
+        // must win instead of an arbitrary map entry.
+        let parsed_uuid = object_uuid.parse().expect("uuid");
+        let remote_v4 = drive.push_encrypted_object_with_uuid(
+            &key,
+            "alpha.txt",
+            parsed_uuid,
+            b"remote-v4",
+            "rev-v4",
+        );
+        let remote_v5 = drive.push_encrypted_object_with_uuid(
+            &key,
+            "alpha.txt",
+            parsed_uuid,
+            b"remote-v5",
+            "rev-v5",
+        );
+        let fourth = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("download latest");
+        assert_eq!(fourth.downloaded, 1);
+        assert_eq!(fourth.uploaded, 0);
+        assert_eq!(
+            std::fs::read(root.join("alpha.txt")).expect("read"),
+            b"remote-v5"
+        );
+        let after_latest = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|file| file.rel_path == "alpha.txt")
+            .expect("alpha tracked");
+        assert_eq!(after_latest.version, after_download.version + 1);
+        assert_eq!(
+            after_latest.remote_id.as_deref(),
+            Some(remote_v5.id.as_str())
+        );
+        assert_ne!(
+            after_latest.remote_id.as_deref(),
+            Some(remote_v4.id.as_str())
+        );
+        let versions = db
+            .with_conn(|conn| {
+                crate::retention::list_versions(conn, "alpha.txt")
+                    .map_err(|error| db::DbError::Integrity(error.to_string()))
+            })
+            .expect("versions");
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].version, after_download.version);
+        assert_eq!(
+            versions[0].remote_id.as_deref(),
+            Some(remote_v3.id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn new_remote_object_conflicts_with_local_edit_using_stable_uuid() {
+        let (dir, db, key, drive) = setup_env();
+        let root = dir.path().join("MyFiles");
+        let trash = LocalVaultTrash::new(dir.path().join("Trash"));
+        let clock = FixedClock(6_500);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("alpha.txt"), b"local-v1").expect("write");
+
+        run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("initial sync");
+        let before = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|file| file.rel_path == "alpha.txt")
+            .expect("alpha tracked");
+        let object_uuid = before.object_uuid.clone().expect("object uuid");
+
+        drive.push_encrypted_object_with_uuid(
+            &key,
+            "alpha.txt",
+            object_uuid.parse().expect("uuid"),
+            b"remote-v2",
+            "rev-v2",
+        );
+        std::fs::write(root.join("alpha.txt"), b"local-v2").expect("local edit");
+
+        let report = run_sync_once(
+            &db,
+            &drive,
+            &SyncContext {
+                file_wrap_key: &key,
+                vault_folder_id: "vault-folder",
+                local_root: &root,
+                pc_name: "OFFICE-PC",
+                clock: &clock,
+                trash: &trash,
+                options: SyncOptions::default(),
+            },
+        )
+        .await
+        .expect("conflict sync");
+        assert_eq!(
+            report.conflicts,
+            vec!["alpha (conflict OFFICE-PC 2026-12-12).txt"]
+        );
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(
+            std::fs::read(root.join("alpha.txt")).expect("alpha"),
+            b"remote-v2"
+        );
+        assert_eq!(
+            std::fs::read(root.join("alpha (conflict OFFICE-PC 2026-12-12).txt"))
+                .expect("conflict"),
+            b"local-v2"
+        );
+        let conflict = db
+            .with_conn(db::list_tracked_files)
+            .expect("tracked")
+            .into_iter()
+            .find(|file| file.rel_path == "alpha (conflict OFFICE-PC 2026-12-12).txt")
+            .expect("conflict tracked");
+        assert_eq!(conflict.version, 1);
+        let versions = db
+            .with_conn(|conn| {
+                crate::retention::list_versions(conn, "alpha.txt")
+                    .map_err(|error| db::DbError::Integrity(error.to_string()))
+            })
+            .expect("versions");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, before.version);
     }
 
     #[tokio::test]

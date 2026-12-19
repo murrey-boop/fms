@@ -41,7 +41,11 @@ function AccessHeader({ note }: { note?: string }) {
 
 export function LoadingScreen() {
   return (
-    <div className="app-canvas flex min-h-screen items-center justify-center px-6">
+    <div
+      aria-live="polite"
+      className="app-canvas flex min-h-screen items-center justify-center px-6"
+      role="status"
+    >
       <div className="flex flex-col items-center text-center">
         <BrandMark className="size-12 rounded-2xl" />
         <p className="mt-4 font-display text-2xl text-foreground">Opening vault…</p>

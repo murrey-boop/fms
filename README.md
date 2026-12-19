@@ -15,7 +15,7 @@ Phases 1–7 and the follow-up hardening phases A–E are implemented:
 - Streaming and in-memory XChaCha20-Poly1305 chunked file encryption/decryption with header-bound metadata AAD; Argon2id passphrase envelope and Base32 recovery-key envelope
 - OAuth 2.0 PKCE loopback sign-in (`drive.file` scope), serialized token refresh, and auth state machine
 - Google Drive v3 client for root `VaultSync` discovery/creation, 1 MiB chunked resumable ciphertext uploads, downloads, change pages, `op_id` lookup, and trash
-- Sync engine with 9-row conflict decision matrix, mass-delete guard, exponential backoff/dead-letter retry policy, `in_progress` crash recovery, file-identity rename detection (NTFS file index on Windows, inode on Unix), OS Recycle Bin deletion via the `trash` crate with app-managed fallback, ciphertext quarantine for undecryptable or hash-mismatched downloads, and conflict copies
+- Sync engine with 9-row conflict decision matrix, mass-delete guard, exponential backoff/dead-letter retry policy, `in_progress` crash recovery, file-identity rename detection (NTFS file index on Windows, inode on Unix), OS Recycle Bin deletion via the `trash` crate with app-managed fallback, ciphertext quarantine for undecryptable or hash-mismatched downloads, conflict copies, preserved `file_versions` history for uploads/downloads, and stable object-UUID mapping for new Drive objects
 - Disaster recovery with `VaultSync` Drive layout, encrypted `VACUUM INTO` DB snapshots (local + optional second location + Drive), encrypted manifest segments (including soft-delete, legal-hold, and retention state), encrypted audit segments, `data/*.vault` header rebuild fallback, `verify_vault`, and `restore_vault`
 - Keyed BLAKE3 v2 audit hash chain using the `audit` HKDF subkey, legacy v1 chain migration, chain-head display/export, and UI/security documentation that the log is tamper-evident (not tamper-proof) and app-observed only
 - Retention policy, soft-delete Trash, version pruning, permanent purge, legal hold, and a scheduled maintenance loop (hourly plus after unlock/restore) that purges expired trash and prunes expired versions
@@ -131,12 +131,19 @@ Automated checks that have been run on the current tree:
 - [x] `cargo audit` passes against the online advisory database
 - [x] Unsigned Windows MSI/NSIS artifact builds and uploads in CI
 
+Manual Windows VM checks confirmed against the installed CI artifact:
+
+- [x] Install the CI-built MSI/NSIS artifact on a Windows VM
+- [x] Google Desktop OAuth sign-in/refresh and opaque Drive ciphertext
+- [x] BitLocker protection notice, Start with Windows, and single-instance focus
+- [x] `\\?\` long paths, Recycle Bin delete/restore re-upload, and NTFS rename detection
+- [x] Backup snapshots and `verify_vault`
+
 Remaining manual verification:
 
-- [ ] Install the CI-built MSI/NSIS artifact on a Windows VM
 - [ ] Sign Windows MSI/NSIS installer with an Authenticode certificate before distribution
-- [ ] Complete live Google OAuth Desktop account test and clean-VM restore (`docs/LIVE_TEST_CHECKLIST.md`)
-- [ ] Manual Windows checks for Credential Manager, BitLocker notice, start-with-Windows, single-instance focus, `\\?\` long paths, Recycle Bin restore, and NTFS rename detection
+- [ ] Complete live Google OAuth revoke/reconnect, second-machine conflict, and clean-VM disaster restore (`docs/LIVE_TEST_CHECKLIST.md`)
+- [ ] Manual Windows checks for Credential Manager chunking/rotation, reserved names/sharing retries, remote `data/*.vault` removal fallback, kiosk lock, and audit tamper/retention behavior
 
 ## Architecture, security, compliance, and UI docs
 

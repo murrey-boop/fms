@@ -18,48 +18,31 @@ around WebKitGTK scale-factor queries on unrealised widgets.
 ## Live Google OAuth acceptance test still manual
 
 Automated tests use a mock `DriveApi` and a fake/in-memory OAuth token store.
-Interactive sign-in with a real Google OAuth Desktop client
+Initial sign-in, token refresh, and opaque Drive ciphertext have been confirmed
+against a real Google OAuth Desktop client
 (`VAULT_SYNC_GOOGLE_CLIENT_ID` and `VAULT_SYNC_GOOGLE_CLIENT_SECRET`) and a
-real Google Drive account is covered by `docs/LIVE_TEST_CHECKLIST.md` and must
-be run manually. Remember that Google
+real Google Drive account. The remaining live account checks (revoke /
+reconnect, second-machine conflict, and clean-VM restore) are covered by
+`docs/LIVE_TEST_CHECKLIST.md` and must be run manually. Remember that Google
 expires refresh tokens after 7 days while the OAuth consent screen is in
 **Testing** status; publish to **In production** for durable tokens.
 
 ## Windows-only behavior needs a Windows VM pass
 
 The following behaviors depend on Windows services or paths that are not
-available in Linux CI. Their platform-independent logic has unit tests, but final
-acceptance requires a Windows VM run (see `docs/LIVE_TEST_CHECKLIST.md`):
+available in Linux CI. Their platform-independent logic has unit tests, and the
+Windows VM has confirmed the installer, BitLocker notice, Start with Windows,
+single-instance focus, `\\?\` long paths, Recycle Bin delete/restore
+re-upload, NTFS rename detection, backup, and `verify_vault`. Remaining checks
+are tracked in `docs/LIVE_TEST_CHECKLIST.md`:
 
 - Windows Credential Manager storage (`keyring` `windows-native`), including
-  chunking for secrets above the ~2.5 KB Credential Manager blob limit. The
-  chunking logic is unit-tested on Linux.
-- `\\?\` extended-length path handling against the 260-character `MAX_PATH`
-  limit; helper logic is unit-tested on Linux.
-- Sharing-violation retry behavior on locked files; detection logic is
-  unit-tested, real NTFS sharing semantics require Windows.
-- BitLocker volume protection detection via PowerShell/CIM
-  (`Win32_EncryptableVolume.ProtectionStatus`); parser/drive-letter logic is
-  unit-tested, live WMI query requires Windows.
-- Start-with-Windows autostart enable/disable and single-instance focus
-  behavior.
-- Unsigned MSI/NSIS installer build and installation.
-- Recycle Bin integration: local sync deletes go through the OS (Explorer moves
-  them to Recycle Bin) and remote deletes move remaining local copies with the
-  `trash` crate to the OS Recycle Bin (fallback
-  `%LOCALAPPDATA%\com.murrey.vault-sync\trash` if the platform trash is
-  unavailable). Restoring a file from the Recycle Bin makes the next sync
-  re-upload it. The app's **Trash** button is a separate retention soft-delete
-  that does not use the OS Recycle Bin. Verify placement and recovery in the
-  Windows Recycle Bin on the Windows VM; the fallback path is unit-tested on
-  Linux.
-- NTFS file-index rename detection uses `volume_serial_number` + `file_index`
-  (obtained via `GetFileInformationByHandle`) on Windows and `dev` + `ino` on
-  Unix. Renames preserve the tracked row, version history, and remote identity
-  mapping, then upload the renamed ciphertext and trash the old remote object
-  after the new upload succeeds. Verify renames (including directory renames,
-  case-only renames, and edit-plus-rename) on a real NTFS volume in the Windows
-  VM; cross-platform rename logic is integration-tested on Linux.
+  chunking for secrets above the ~2.5 KB Credential Manager blob limit and
+  refresh-token rotation. The chunking logic is unit-tested on Linux.
+- Reserved-name and sharing-violation retry behavior on locked files;
+  detection logic is unit-tested, real NTFS sharing semantics require Windows.
+- Remote `data/*.vault` removal fallback trash path, kiosk lock, and audit
+  tamper/retention behavior on the VM.
 
 ## `cargo audit` needs advisory database access
 

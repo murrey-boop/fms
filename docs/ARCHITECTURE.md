@@ -123,8 +123,11 @@ removed, the next user must sign in and restore from Drive.
    - `sync/engine.rs`: `SyncController` single-flight runner, `in_progress` →
      `pending` crash recovery, `op_id` idempotent upload replay, atomic writes
      after BLAKE3 verification, conflict copies
-     (`name (conflict PCNAME YYYY-MM-DD).ext`), and quarantine of truncated or
-     tampered ciphertext so nothing untrusted enters the sync folder.
+     (`name (conflict PCNAME YYYY-MM-DD).ext`), quarantine of truncated or
+     tampered ciphertext so nothing untrusted enters the sync folder, stable
+     object-UUID mapping for new Drive objects created by uploads on another
+     machine, and `file_versions` recording for superseded upload/download
+     versions (pruned later by retention).
    - Tray icon, minimize-on-close, clean shutdown drain, unlock/lock/sync
      commands, conflict resolution, dead-letter listing, and Tauri events.
 5. Phase 5 disaster recovery:

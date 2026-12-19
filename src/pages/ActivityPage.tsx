@@ -140,10 +140,6 @@ export function ActivityPage({
           </div>
 
           <div className="flex shrink-0 flex-wrap gap-2 lg:flex-col">
-            <button className={btn.secondary} onClick={onVerifyAudit} type="button">
-              <Icon name="shield" size={15} />
-              Verify chain
-            </button>
             <button
               className={btn.secondary}
               onClick={() => onExportAudit("csv")}

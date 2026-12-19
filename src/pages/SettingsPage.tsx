@@ -19,6 +19,7 @@ export function SettingsPage({
   onPolicyChange,
   onSaveRetention,
   files,
+  trash,
   holdPrefix,
   onHoldPrefix,
   onLegalHold,
@@ -51,6 +52,7 @@ export function SettingsPage({
   onPolicyChange: (next: RetentionPolicy) => void;
   onSaveRetention: (event: FormEvent) => void;
   files: FileRow[];
+  trash: FileRow[];
   holdPrefix: string;
   onHoldPrefix: (value: string) => void;
   onLegalHold: (hold: boolean) => void;
@@ -82,7 +84,7 @@ export function SettingsPage({
   const authorized = authState === "authorized";
   const holdFolders = Array.from(
     new Set(
-      files.flatMap((file) => {
+      [...files, ...trash].flatMap((file) => {
         const parts = file.rel_path.split("/");
         const folders: string[] = [];
         for (let index = 1; index < parts.length; index += 1) {

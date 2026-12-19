@@ -682,8 +682,9 @@ pub async fn purge(
                     if let Some(rid) = remote_id {
                         ids.push(rid);
                     }
-                    let mut stmt =
-                        conn.prepare("SELECT remote_id FROM file_versions WHERE file_id = ?1")?;
+                    let mut stmt = conn.prepare(
+                        "SELECT remote_id FROM file_versions WHERE file_id = ?1 AND pruned_at IS NULL",
+                    )?;
                     let v_ids: Vec<Option<String>> = stmt
                         .query_map([file_id], |row| row.get(0))?
                         .collect::<Result<Vec<_>, _>>()?;

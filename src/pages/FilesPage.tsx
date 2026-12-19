@@ -37,6 +37,7 @@ export function FilesPage({
   const [versionsLoading, setVersionsLoading] = useState(false);
   const [versionsError, setVersionsError] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deletingPath, setDeletingPath] = useState<string | null>(null);
 
   const counts = useMemo(
     () => ({
@@ -81,6 +82,16 @@ export function FilesPage({
       setVersionsError(String(error));
     } finally {
       setVersionsLoading(false);
+    }
+  }
+
+  async function trashRow(relPath: string) {
+    if (deletingPath !== null) return;
+    setDeletingPath(relPath);
+    try {
+      await onSoftDelete(relPath);
+    } finally {
+      setDeletingPath(null);
     }
   }
 
@@ -242,9 +253,14 @@ export function FilesPage({
                       />
                       <IconButton
                         danger
+                        disabled={deletingPath !== null}
                         icon="trash"
-                        label={`Move ${file.rel_path} to trash`}
-                        onClick={() => void onSoftDelete(file.rel_path)}
+                        label={
+                          deletingPath === file.rel_path
+                            ? `Moving ${file.rel_path} to trash`
+                            : `Move ${file.rel_path} to trash`
+                        }
+                        onClick={() => void trashRow(file.rel_path)}
                       />
                     </div>
                   </div>
