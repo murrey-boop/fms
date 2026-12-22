@@ -21,14 +21,22 @@ Rust modules live in `src-tauri/src/`:
 - `db/` SQLCipher-encrypted connection (`DbRuntime`), explicit DB-open state machine, OS-keyring DB key provider (`DbKeyStore`), startup keyring probe, safe non-secret diagnostics, integrity checks, migrations, move-aside recovery, and status/file queries
 - `disk/` best-effort BitLocker protection check for the sync folder volume (Windows PowerShell/CIM; `unknown` elsewhere)
 - `drive/` Google Drive v3 integration (`DriveApi` trait, chunked resumable upload, folder discovery, download, changes, trash)
+- `import/` bulk import of user-selected files/folders into the local sync folder with path sanitization, ignored-name/symlink skipping, `skip`/`rename` collision handling, atomic no-clobber writes, cancellation, and progress callbacks/events
 - `paths/` Windows-safe path sanitization preserving extensions on reserved names, `\\?\` extended-length path helpers, sharing-violation retry detection
-- `sync/` watcher, BLAKE3 hashing, 9-row conflict decision matrix (`matrix.rs`), retry/backoff policy (`retry.rs`), single-flight sync runner with crash recovery, ciphertext quarantine, OS Recycle Bin integration via the `trash` crate with app-managed fallback, file-identity rename detection (`engine.rs`), and best-effort plaintext cache removal
+- `sync/` watcher, BLAKE3 hashing, 9-row conflict decision matrix (`matrix.rs`), retry/backoff policy (`retry.rs`), single-flight sync runner with crash recovery, ciphertext quarantine, OS Recycle Bin integration via the `trash` crate with app-managed fallback, file-identity rename detection (`engine.rs`), streaming file hashing with identity/size/mtime hash reuse for unchanged local files, and best-effort plaintext cache removal
 - `vault/` Drive layout (`data/`, `_meta/manifest/`, `_meta/db-snapshots/`, `_meta/audit/`), encrypted `VACUUM INTO` snapshots + retention, encrypted manifest segments (including soft-delete, legal-hold and retention state), audit segment backup/restore, index rebuild fallback, `verify_vault`, and `restore_vault_from_drive`
 - `audit/` keyed BLAKE3 v2 hash chain using the `audit` HKDF subkey, legacy v1 migration, chain verification/head, CSV/PDF export, and encrypted `_meta/audit/` segments
 - `retention/` soft-delete trash, version listing, configurable retention policy, permanent purge, expired-trash purge, version pruning, legal hold, and the scheduled maintenance runner
 - `publish/` optional upload-only media `PublishProvider` trait (`DisabledPublishProvider` default, explicit unencrypted confirmation guard)
-- `commands.rs` Tauri command boundary for the UI, scheduled maintenance entrypoint, kiosk lock, disk-encryption check, default sync folder, and autostart commands
+- `commands.rs` Tauri command boundary for the UI, scheduled maintenance entrypoint, bulk import/cancel commands, kiosk lock, disk-encryption check, default sync folder, and autostart commands
 - `lib.rs` plugin registration, tray setup, command registration, and background maintenance scheduler
+
+## First-run setup, auto-sync, and import flow
+
+- After a vault is unlocked, the frontend shows a mandatory production setup wizard until the per-device completion marker is stored in `localStorage` (`vault-sync:setup-complete:v1`). The wizard requires: Google Drive connected, local sync folder selected, volume disk-encryption protected or explicit risk acceptance, first encrypted backup snapshot created, retention policy saved, and audit chain verified. The 8-hour auto-sync step is always acknowledged by completion.
+- In-app auto-sync is a frontend scheduler: while the app is open, the vault is unlocked, Drive is authorized, a local folder is configured, and setup is complete, it schedules the next sync from `SyncStatus.last_sync_at` (+8 hours). It also triggers once after unlock, after imports that copied files, and via manual `Sync now`. Locking, quitting, or losing Drive authorization pauses it. No Windows Task Scheduler or headless sync service is installed.
+- `import_into_vault` runs copying on a blocking task with `ImportControl` single-import guard and cancellation flag. It emits `import-progress` events (`total`, `copied`, `skipped`, `renamed`, `processed`), sanitizes relative paths, skips symlinks/hidden/system junk and source paths inside the vault, writes temp files then persists with no-clobber semantics, and never overwrites existing destination files (`skip` default; `rename` creates numbered copies).
+- Local hash reuse stores `files.mtime_ns` (migration adds the column) and reuses `base_hash` only when file identity, size, and nanosecond mtime all match; otherwise it streams the file through BLAKE3. Drive change sync uses persisted `changes_page_token` deltas.
 
 ## Process model & managed state
 
@@ -76,6 +84,15 @@ loaded or generated.
   commands operate only on paths passed explicitly by the user's picker choices.
 - The local sync folder holds plaintext working copies; the UI displays a
   BitLocker warning (or "could not determine" notice) for its volume.
+- Bulk import uses native file/folder pickers, copies selected sources into the
+  local sync folder, skips symlinks/hidden/system junk, and never overwrites an
+  existing destination file unless rename mode creates a numbered copy.
+- The legal-hold path field accepts either a relative path typed by the user or
+  a folder chosen with a native picker restricted to the local sync folder;
+  `/` targets all files. Prefix matching escapes SQL `LIKE` wildcards (`%`, `_`,
+  `\`) so typed characters match literally.
+- Desktop icon assets in `src-tauri/icons/` are generated from
+  `app-icon.svg` with the Tauri icon generator (ink/citron brand mark).
 
 ### Kiosk / shared-PC mode
 
@@ -169,6 +186,10 @@ removed, the next user must sign in and restore from Drive.
    - Native dialogs, absolute default sync folder, passphrase confirm/strength
      UI, BitLocker notice, kiosk lock behavior, keyed audit chain hardening,
      retention scheduler tests, and updated docs.
+   - Bulk import, mandatory first-run setup wizard, in-app 8-hour auto-sync,
+     legal-hold folder picker/typed paths with literal LIKE escaping, custom
+     ink/citron icons, Node 24 CI actions, and streaming/hash-reuse sync speed
+     improvements.
 
 The OAuth client ID is supplied by `VAULT_SYNC_GOOGLE_CLIENT_ID`. It is public
 configuration, not a secret. The Desktop app client secret is supplied by

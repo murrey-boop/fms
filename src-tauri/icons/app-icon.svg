@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="144" y1="96" x2="896" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e4fb88"/>
+      <stop offset="0.56" stop-color="#d7f36b"/>
+      <stop offset="1" stop-color="#badc45"/>
+    </linearGradient>
+    <filter id="markShadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="26" stdDeviation="20" flood-color="#111708" flood-opacity="0.16"/>
+    </filter>
+  </defs>
+  <rect x="28" y="28" width="968" height="968" rx="236" fill="url(#bg)"/>
+  <rect x="42" y="42" width="940" height="940" rx="222" fill="none" stroke="#111708" stroke-opacity="0.10" stroke-width="8"/>
+  <g filter="url(#markShadow)" transform="translate(176 176) scale(30.55)" fill="none" stroke="#111708" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.45">
+    <path d="M4 6.5 11 3l7 3.5v9L11 19l-7-3.5v-9Z"/>
+    <circle cx="11" cy="11" r="2.3"/>
+    <path d="M11 13.3V16"/>
+  </g>
+  <circle cx="814" cy="210" r="38" fill="#111708" fill-opacity="0.10"/>
+</svg>

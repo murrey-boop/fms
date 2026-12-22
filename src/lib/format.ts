@@ -86,6 +86,34 @@ export function syncStateLabel(state: string): string {
   }
 }
 
+export const AUTO_SYNC_INTERVAL_SECONDS = 8 * 60 * 60;
+
+export function nextAutoSyncAt(
+  lastSyncAt: number | null | undefined,
+  now = Math.floor(Date.now() / 1000)
+): number {
+  return lastSyncAt && lastSyncAt > 0
+    ? lastSyncAt + AUTO_SYNC_INTERVAL_SECONDS
+    : now;
+}
+
+export function autoSyncScheduleLabel(lastSyncAt: number | null | undefined): string {
+  if (!lastSyncAt) {
+    return "Automatic sync every 8 hours while Vault Sync is open and unlocked.";
+  }
+  return `Automatic sync every 8 hours · next around ${formatUnix(nextAutoSyncAt(lastSyncAt))}`;
+}
+
+export function relativeFolderPrefix(root: string, picked: string): string | null {
+  const cleanRoot = root.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const cleanPicked = picked.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleanRoot) return null;
+  if (cleanPicked.toLowerCase() === cleanRoot.toLowerCase()) return "/";
+  const prefix = `${cleanRoot}/`;
+  if (!cleanPicked.toLowerCase().startsWith(prefix.toLowerCase())) return null;
+  return cleanPicked.slice(prefix.length);
+}
+
 export function driveStateLabel(state: string): string {
   switch (state) {
     case "authorized":

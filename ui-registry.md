@@ -244,6 +244,62 @@ Last updated: 2026-12-18
 
 **Pattern notes:** `role="alert"` is required; messages must never expose passphrases, tokens, keys, or file contents.
 
+### Production Setup Wizard
+
+File: `src/components/SetupWizard.tsx`
+Last updated: 2026-12-22
+
+| Property | Class |
+| --- | --- |
+| Page shell | `app-canvas min-h-screen`, centered `max-w-3xl` content with `BrandMark` wordmark header |
+| Header status | `Badge` primary when ready, warning otherwise, with `shield`/`lock` icon and `x of 7 complete` |
+| Hero | `font-display text-4xl leading-[1.05] tracking-[-0.03em] sm:text-5xl`, citron accent phrase |
+| Progress bar | `h-1.5 overflow-hidden rounded-full bg-border`, inner `bg-primary transition-[width] duration-300` |
+| Step card | `rounded-2xl border p-4 sm:p-5`; complete `border-primary/25 bg-primary/[0.04]`, pending `border-border bg-card-raised/60` |
+| Step index bubble | `size-7 rounded-full border font-mono text-[11px] font-semibold`; complete `border-primary bg-primary text-primary-foreground`, pending `border-border-strong bg-muted` |
+| Disk risk acceptance | `Callout` danger/warning + `rounded-xl border border-border bg-background/50 p-3` checkbox row |
+| Footer card | `Card mt-6 flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between` with primary complete button |
+
+**Pattern notes:** Reuse `Callout` for success/error per step, keep all real actions backend-backed, and never render a fake/placeholder completion.
+
+### Bulk Import Card (Files)
+
+File: `src/pages/FilesPage.tsx`
+Last updated: 2026-12-22
+
+| Property | Class |
+| --- | --- |
+| Card | `Card space-y-3 p-4 sm:p-5` above the file list |
+| Header | `h2` `flex items-center gap-2 text-sm font-semibold` with `plus` primary icon |
+| Policy select | `inputClass min-w-32 py-2 text-xs`, label `text-[10px] font-semibold uppercase tracking-[0.12em]` |
+| Progress panel | `space-y-1.5 rounded-xl border border-border bg-muted/35 p-3` + `h-1.5` primary progress bar |
+| Result message | `Callout icon="checkCircle" tone="success"` |
+
+**Pattern notes:** Default to `Skip existing`; rename option is "Keep both". Cancel appears only while busy. Keep empty-state action wired to folder import.
+
+### Legal Hold Picker & Auto-sync Rows (Settings)
+
+File: `src/pages/SettingsPage.tsx`
+Last updated: 2026-12-22
+
+| Property | Class |
+| --- | --- |
+| Path combobox | `inputClass min-w-52 flex-1 font-mono` + `datalist` of folders in `[...files, ...trash]` plus `/` |
+| Picker button | `btn.secondary` "Choose folder" beside input, scoped to local sync folder |
+| Auto-sync status | flex row with `refresh` icon, `Badge tone="primary"` `8h` |
+| Provider tiles | `rounded-xl border px-3.5 py-3`; Google Drive `border-primary/25 bg-primary/[0.06]` Active/Primary, S3-compatible `border-border bg-muted/35` Planned |
+
+**Pattern notes:** Keep legal-hold input editable for arbitrary relative paths and `/` for all files; do not revert to a select-only list.
+
+### App Icon
+
+File: `src-tauri/icons/app-icon.svg`
+Last updated: 2026-12-22
+
+- Source SVG: citron gradient rounded square (`#d7f36b` family) with ink (`#111708`) brand shield/keyhole mark, subtle inner hairline, and corner dot.
+- Generate all desktop sizes with `npm run tauri icon -- src-tauri/icons/app-icon.svg`; keep `icon.ico`/`icon.icns`/PNG tiles in sync with this source.
+- Canvas layering rule: `.app-canvas > :not(aside)` sets relative/z-index 1; `aside` keeps `lg:sticky` behavior via `.app-canvas > aside { z-index: 2; }`.
+
 ## Superseded
 
 The previous flat "Baseline — Updated 2026-12-12" registry (single-page `src/App.tsx` layout with no sidebar, old `rounded-lg` cards, no shadows) has been replaced by the Editorial Vault Ledger system above.

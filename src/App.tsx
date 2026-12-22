@@ -12,6 +12,8 @@ import type {
   DeadLetterRow,
   DiskEncryptionReport,
   FileRow,
+  ImportProgress,
+  ImportReport,
   Page,
   RestoreCredKind,
   RestoreMode,
@@ -28,12 +30,39 @@ import {
   RecoveryScreen,
 } from "./components/AccessScreens";
 import { Icon } from "./components/Icon";
+import { SetupWizard } from "./components/SetupWizard";
 import { Shell } from "./components/Shell";
 import { ActivityPage } from "./pages/ActivityPage";
 import { FilesPage } from "./pages/FilesPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TrashPage } from "./pages/TrashPage";
+import { nextAutoSyncAt, relativeFolderPrefix } from "./lib/format";
+
+const SETUP_COMPLETE_KEY = "vault-sync:setup-complete:v1";
+
+function readSetupComplete(): boolean {
+  try {
+    return window.localStorage.getItem(SETUP_COMPLETE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeSetupComplete(value: boolean) {
+  try {
+    if (value) {
+      window.localStorage.setItem(SETUP_COMPLETE_KEY, "1");
+    } else {
+      window.localStorage.removeItem(SETUP_COMPLETE_KEY);
+    }
+  } catch {
+    // localStorage can be unavailable in hardened webviews; the wizard still
+    // runs for the current session.
+  }
+}
+
+type ImportPolicy = "skip" | "rename";
 
 function App() {
   const [page, setPage] = useState<Page>("overview");
@@ -94,6 +123,17 @@ function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [driveMessage, setDriveMessage] = useState<string | null>(null);
+
+  const [setupComplete, setSetupComplete] = useState(readSetupComplete);
+  const [setupBackupDone, setSetupBackupDone] = useState(false);
+  const [setupRetentionSaved, setSetupRetentionSaved] = useState(false);
+  const [syncAfterUnlock, setSyncAfterUnlock] = useState(false);
+  const wasUnlockedRef = useRef(false);
+  const lastSyncAttemptRef = useRef(0);
+
+  const [importBusy, setImportBusy] = useState(false);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [importMessage, setImportMessage] = useState<string | null>(null);
 
   const loadInitialState = useCallback(async () => {
     const errors: string[] = [];
@@ -184,6 +224,9 @@ function App() {
         setAuthState("auth_required");
         setAuthError(event.payload);
       }),
+      listen<ImportProgress>("import-progress", (event) =>
+        setImportProgress(event.payload)
+      ),
       listen<string>("error", (event) => setBackendError(event.payload)),
     ];
     return () => {
@@ -260,6 +303,51 @@ function App() {
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [kioskMode, vaultUnlocked, kioskRemoveCache, vaultBusy, localDir, authState]);
+
+  useEffect(() => {
+    if (vaultUnlocked && !wasUnlockedRef.current) {
+      setSyncAfterUnlock(true);
+    } else if (!vaultUnlocked) {
+      setSyncAfterUnlock(false);
+    }
+    wasUnlockedRef.current = vaultUnlocked;
+  }, [vaultUnlocked]);
+
+  // In-app 8-hour auto-sync. Runs only while the app is open, the vault is
+  // unlocked, Drive is authorized, and a local folder is configured. Also
+  // fires once after unlock so returning to the app catches up immediately.
+  useEffect(() => {
+    if (
+      !vaultUnlocked ||
+      !setupComplete ||
+      authState !== "authorized" ||
+      !localDir.trim() ||
+      !status ||
+      syncBusy
+    ) {
+      return;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const attemptSec = Math.floor(lastSyncAttemptRef.current / 1000);
+    const lastSyncAt = Math.max(status.last_sync_at ?? 0, attemptSec) || null;
+    const dueSec = syncAfterUnlock ? nowSec : nextAutoSyncAt(lastSyncAt, nowSec);
+    const delayMs = Math.max(0, dueSec * 1000 - Date.now());
+    const timer = window.setTimeout(() => {
+      lastSyncAttemptRef.current = Date.now();
+      setSyncAfterUnlock(false);
+      void handleSyncNow(false);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    vaultUnlocked,
+    setupComplete,
+    authState,
+    localDir,
+    status?.last_sync_at,
+    status?.state,
+    syncBusy,
+    syncAfterUnlock,
+  ]);
 
   async function handleCreateVault(event: React.FormEvent) {
     event.preventDefault();
@@ -381,6 +469,7 @@ function App() {
       setBackupMessage(
         `Backup ${report.snapshot_name} created (${report.manifest_entries} manifest entries).`
       );
+      setSetupBackupDone(true);
       await loadInitialState();
     } catch (error) {
       setBackendError(String(error));
@@ -583,8 +672,8 @@ function App() {
     }
   }
 
-  async function handleSaveRetention(event: React.FormEvent) {
-    event.preventDefault();
+  async function handleSaveRetention(event?: React.FormEvent) {
+    event?.preventDefault();
     setBackendError(null);
     setSettingsMessage(null);
     try {
@@ -594,10 +683,130 @@ function App() {
         keepDays: Number(policy.keep_days),
       });
       setSettingsMessage("Retention policy saved.");
+      setSetupRetentionSaved(true);
       await loadInitialState();
     } catch (error) {
       setBackendError(String(error));
     }
+  }
+
+  async function handleImportFiles(policy: ImportPolicy) {
+    if (!localDir.trim()) {
+      setBackendError("Choose a local sync folder before importing.");
+      return;
+    }
+    try {
+      const selected = await open({
+        multiple: true,
+        directory: false,
+        title: "Choose files to import into Vault Sync",
+      });
+      if (!selected) return;
+      const sources = Array.isArray(selected) ? selected : [selected];
+      if (sources.length === 0) return;
+      await runImport(sources, policy);
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function handleImportFolder(policy: ImportPolicy) {
+    if (!localDir.trim()) {
+      setBackendError("Choose a local sync folder before importing.");
+      return;
+    }
+    try {
+      const selected = await open({
+        multiple: false,
+        directory: true,
+        defaultPath: localDir.trim() || undefined,
+        title: "Choose a folder to import into Vault Sync",
+      });
+      if (!selected || typeof selected !== "string") return;
+      await runImport([selected], policy);
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function runImport(sources: string[], policy: ImportPolicy) {
+    setImportBusy(true);
+    setImportProgress(null);
+    setImportMessage(null);
+    setBackendError(null);
+    try {
+      const report = await invoke<ImportReport>("import_into_vault", {
+        localDir,
+        sources,
+        conflictPolicy: policy,
+      });
+      const details = [
+        `${report.copied} copied`,
+        report.renamed > 0 ? `${report.renamed} renamed` : null,
+        report.skipped > 0 ? `${report.skipped} skipped` : null,
+      ].filter(Boolean);
+      if (report.cancelled) {
+        setImportMessage(`Import cancelled · ${details.join(" · ")}.`);
+      } else {
+        setImportMessage(
+          `Import complete · ${details.join(" · ")}.` +
+            (report.copied > 0
+              ? authState === "authorized"
+                ? " Sync started to encrypt and upload the imported files."
+                : " Connect Google Drive, then run Sync now to upload the imported files."
+              : "")
+        );
+      }
+      await loadInitialState();
+      if (report.copied > 0 && authState === "authorized") {
+        void handleSyncNow(false);
+      }
+    } catch (error) {
+      setBackendError(String(error));
+    } finally {
+      setImportBusy(false);
+      setImportProgress(null);
+    }
+  }
+
+  async function handleCancelImport() {
+    try {
+      await invoke("cancel_import");
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  async function chooseHoldFolder() {
+    if (!localDir.trim()) {
+      setBackendError("Choose a local sync folder first, or type a relative path.");
+      return;
+    }
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: localDir.trim(),
+        title: "Choose a folder for legal hold",
+      });
+      if (typeof selected !== "string") return;
+      const prefix = relativeFolderPrefix(localDir, selected);
+      if (prefix === null) {
+        setBackendError(
+          "Choose a folder inside your local sync folder, or type a relative matter path."
+        );
+        return;
+      }
+      setHoldPrefix(prefix);
+    } catch (error) {
+      setBackendError(String(error));
+    }
+  }
+
+  function handleCompleteSetup() {
+    writeSetupComplete(true);
+    setSetupComplete(true);
+    setPage("overview");
   }
 
   async function handleSoftDelete(relPath: string) {
@@ -793,6 +1002,30 @@ function App() {
         vaultMessage={vaultMessage}
       />
     );
+  } else if (!setupComplete) {
+    content = (
+      <SetupWizard
+        auditMessage={auditMessage}
+        auditVerification={auditVerification}
+        authBusy={authBusy}
+        authError={authError}
+        authState={authState}
+        backupDone={setupBackupDone}
+        backupMessage={backupMessage}
+        busy={vaultBusy || syncBusy}
+        diskEncryption={diskEncryption}
+        localDir={localDir}
+        onChooseLocalFolder={() => void chooseLocalFolder()}
+        onComplete={handleCompleteSetup}
+        onCreateBackup={() => void handleCreateBackup()}
+        onSaveRetention={() => void handleSaveRetention()}
+        onSignIn={() => void signIn()}
+        onVerifyAudit={() => void handleVerifyAudit()}
+        policy={policy}
+        retentionMessage={settingsMessage}
+        retentionSaved={setupRetentionSaved}
+      />
+    );
   } else {
     content = (
       <Shell
@@ -841,7 +1074,16 @@ function App() {
           />
         )}
         {page === "files" && (
-          <FilesPage files={files} onSoftDelete={handleSoftDelete} />
+          <FilesPage
+            files={files}
+            importBusy={importBusy}
+            importMessage={importMessage}
+            importProgress={importProgress}
+            onCancelImport={() => void handleCancelImport()}
+            onImportFiles={(policy) => void handleImportFiles(policy)}
+            onImportFolder={(policy) => void handleImportFolder(policy)}
+            onSoftDelete={handleSoftDelete}
+          />
         )}
         {page === "trash" && (
           <TrashPage
@@ -887,6 +1129,7 @@ function App() {
             onKioskMode={setKioskMode}
             onKioskRemoveCache={setKioskRemoveCache}
             onLegalHold={(hold) => void handleLegalHold(hold)}
+            onPickHoldFolder={() => void chooseHoldFolder()}
             onNewPassphrase={setNewPassphrase}
             onNewPassphraseConfirm={setNewPassphraseConfirm}
             onPolicyChange={setPolicy}

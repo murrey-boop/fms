@@ -8,7 +8,7 @@ use crate::sync::matrix::{
     decide_sync_action, is_mass_delete_triggered, LocalChange, RemoteChange, SyncAction,
 };
 use crate::sync::{
-    conflict_filename, hash_bytes, is_ignored_filename, Clock, SyncError, TrashHandler,
+    conflict_filename, hash_bytes, hash_file, is_ignored_filename, Clock, SyncError, TrashHandler,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -74,6 +74,7 @@ struct LocalFileEntry {
     abs_path: PathBuf,
     size: i64,
     mtime: i64,
+    mtime_ns: i64,
     hash: String,
     file_id: Option<String>,
 }
@@ -138,8 +139,13 @@ pub async fn run_sync_once<D: DriveApi>(
     )
     .await?;
 
-    let local_files = scan_local_tree(ctx.local_root)?;
     let mut tracked_files = db.with_conn(db::list_tracked_files)?;
+    let tracked_snapshot: HashMap<String, TrackedFile> = tracked_files
+        .iter()
+        .cloned()
+        .map(|file| (file.rel_path.clone(), file))
+        .collect();
+    let local_files = scan_local_tree(ctx.local_root, &tracked_snapshot)?;
     let remote_scan = fetch_remote_changes(db, drive).await?;
 
     // Detect local renames by file identity and update the in-memory tracked
@@ -358,6 +364,7 @@ pub async fn run_sync_once<D: DriveApi>(
                                 object_uuid: object_uuid.as_deref(),
                                 size: Some(local_entry.size),
                                 mtime: Some(local_entry.mtime),
+                                mtime_ns: Some(local_entry.mtime_ns),
                                 base_hash: Some(&local_entry.hash),
                                 remote_md5: remote_obj.md5_checksum.as_deref(),
                                 remote_rev: remote_obj.head_revision_id.as_deref(),
@@ -391,6 +398,7 @@ pub async fn run_sync_once<D: DriveApi>(
                         abs_path: conflict_abs,
                         size: local_entry.size,
                         mtime: local_entry.mtime,
+                        mtime_ns: local_entry.mtime_ns,
                         hash: local_entry.hash,
                         file_id: local_entry.file_id,
                     };
@@ -426,6 +434,7 @@ pub async fn run_sync_once<D: DriveApi>(
                                 object_uuid: t.object_uuid.as_deref(),
                                 size: t.size,
                                 mtime: t.mtime,
+                                mtime_ns: t.mtime_ns,
                                 base_hash: t.base_hash.as_deref(),
                                 remote_md5: t.remote_md5.as_deref(),
                                 remote_rev: t.remote_rev.as_deref(),
@@ -455,6 +464,7 @@ pub async fn run_sync_once<D: DriveApi>(
                                 object_uuid: t.object_uuid.as_deref(),
                                 size: t.size,
                                 mtime: t.mtime,
+                                mtime_ns: t.mtime_ns,
                                 base_hash: t.base_hash.as_deref(),
                                 remote_md5: t.remote_md5.as_deref(),
                                 remote_rev: t.remote_rev.as_deref(),
@@ -501,6 +511,7 @@ pub async fn run_sync_once<D: DriveApi>(
         let target_path = ctx.local_root.join(&safe_rel);
         write_atomic_file(&target_path, &decrypted.plaintext)?;
         let file_id = path_identity(&target_path);
+        let written_mtime_ns = path_mtime_ns(&target_path);
         db.with_conn(|conn| {
             db::upsert_tracked_file(
                 conn,
@@ -510,6 +521,7 @@ pub async fn run_sync_once<D: DriveApi>(
                     object_uuid: uuid_from_object_name(&remote_obj.name).as_deref(),
                     size: Some(decrypted.metadata.size as i64),
                     mtime: Some(decrypted.metadata.plaintext_mtime),
+                    mtime_ns: written_mtime_ns,
                     base_hash: Some(&actual_hash),
                     remote_md5: remote_obj.md5_checksum.as_deref(),
                     remote_rev: remote_obj.head_revision_id.as_deref(),
@@ -570,6 +582,11 @@ async fn replay_pending_uploads<D: DriveApi>(
             } else {
                 file.base_hash.clone()
             };
+            let mtime_ns = if local_path.exists() {
+                path_mtime_ns(&local_path)
+            } else {
+                file.mtime_ns
+            };
             db.with_conn(|conn| {
                 db::upsert_tracked_file(
                     conn,
@@ -579,6 +596,7 @@ async fn replay_pending_uploads<D: DriveApi>(
                         object_uuid: uuid_from_object_name(&existing.name).as_deref(),
                         size: file.size,
                         mtime: file.mtime,
+                        mtime_ns,
                         base_hash: hash.as_deref(),
                         remote_md5: existing.md5_checksum.as_deref(),
                         remote_rev: existing.head_revision_id.as_deref(),
@@ -629,6 +647,7 @@ async fn replay_pending_uploads<D: DriveApi>(
         )
         .await?;
         let file_id = path_identity(&local_path);
+        let mtime_ns = path_mtime_ns(&local_path);
         db.with_conn(|conn| {
             db::upsert_tracked_file(
                 conn,
@@ -638,6 +657,7 @@ async fn replay_pending_uploads<D: DriveApi>(
                     object_uuid: Some(&object_uuid.to_string()),
                     size: Some(bytes.len() as i64),
                     mtime: file.mtime,
+                    mtime_ns,
                     base_hash: Some(&hash),
                     remote_md5: uploaded.md5_checksum.as_deref(),
                     remote_rev: uploaded.head_revision_id.as_deref(),
@@ -681,6 +701,7 @@ async fn upload_local_file<D: DriveApi>(
                 object_uuid: Some(&object_uuid.to_string()),
                 size: Some(local.size),
                 mtime: Some(local.mtime),
+                mtime_ns: Some(local.mtime_ns),
                 base_hash: Some(&local.hash),
                 remote_md5: None,
                 remote_rev: None,
@@ -727,6 +748,7 @@ async fn upload_local_file<D: DriveApi>(
                 object_uuid: Some(&object_uuid.to_string()),
                 size: Some(local.size),
                 mtime: Some(local.mtime),
+                mtime_ns: Some(local.mtime_ns),
                 base_hash: Some(&local.hash),
                 remote_md5: uploaded.md5_checksum.as_deref(),
                 remote_rev: uploaded.head_revision_id.as_deref(),
@@ -776,6 +798,7 @@ async fn download_remote_file<D: DriveApi>(
     let target_path = ctx.local_root.join(rel_path);
     write_atomic_file(&target_path, &decrypted.plaintext)?;
     let file_id = path_identity(&target_path);
+    let written_mtime_ns = path_mtime_ns(&target_path);
     db.with_conn(|conn| {
         db::record_current_version(conn, rel_path, Some(&remote_obj.id), now)?;
         db::upsert_tracked_file(
@@ -786,6 +809,7 @@ async fn download_remote_file<D: DriveApi>(
                 object_uuid: uuid_from_object_name(&remote_obj.name).as_deref(),
                 size: Some(decrypted.metadata.size as i64),
                 mtime: Some(decrypted.metadata.plaintext_mtime),
+                mtime_ns: written_mtime_ns,
                 base_hash: Some(&actual_hash),
                 remote_md5: remote_obj.md5_checksum.as_deref(),
                 remote_rev: remote_obj.head_revision_id.as_deref(),
@@ -1066,15 +1090,28 @@ fn path_identity(path: &Path) -> Option<String> {
     local_file_identity(path, &meta)
 }
 
-fn scan_local_tree(root: &Path) -> Result<HashMap<String, LocalFileEntry>, SyncError> {
+fn path_mtime_ns(path: &Path) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+fn scan_local_tree(
+    root: &Path,
+    tracked: &HashMap<String, TrackedFile>,
+) -> Result<HashMap<String, LocalFileEntry>, SyncError> {
     let mut out = HashMap::new();
-    scan_dir(root, root, &mut out)?;
+    scan_dir(root, root, tracked, &mut out)?;
     Ok(out)
 }
 
 fn scan_dir(
     root: &Path,
     dir: &Path,
+    tracked: &HashMap<String, TrackedFile>,
     out: &mut HashMap<String, LocalFileEntry>,
 ) -> Result<(), SyncError> {
     if !dir.exists() {
@@ -1090,28 +1127,46 @@ fn scan_dir(
         let path = entry.path();
         let meta = entry.metadata()?;
         if meta.is_dir() {
-            scan_dir(root, &path, out)?;
+            scan_dir(root, &path, tracked, out)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let safe_rel = paths::sanitize_relative_path(&rel_str)?;
-            let bytes = std::fs::read(&path)?;
-            let hash = hash_bytes(&bytes);
-            let mtime = meta
+            let modified = meta
                 .modified()
                 .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            let mtime = modified.map(|d| d.as_secs() as i64).unwrap_or(0);
+            let mtime_ns = modified
+                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
                 .unwrap_or(0);
+            let size = meta.len().min(i64::MAX as u64) as i64;
             let file_id = local_file_identity(&path, &meta);
+            // Reuse the recorded content hash only when the file identity,
+            // byte size, and nanosecond mtime all still match. This avoids
+            // rereading unchanged files on every sync while still hashing any
+            // touched, replaced, or resized file.
+            let hash = match tracked.get(&safe_rel) {
+                Some(row)
+                    if row.base_hash.is_some()
+                        && row.local_file_id == file_id
+                        && row.size == Some(size)
+                        && row.mtime == Some(mtime)
+                        && row.mtime_ns == Some(mtime_ns) =>
+                {
+                    row.base_hash.clone().unwrap_or_default()
+                }
+                _ => hash_file(&path)?,
+            };
             out.insert(
                 safe_rel,
                 LocalFileEntry {
                     abs_path: path,
-                    size: bytes.len() as i64,
+                    size,
                     mtime,
+                    mtime_ns,
                     hash,
                     file_id,
                 },
@@ -2222,6 +2277,7 @@ mod tests {
                     object_uuid: None,
                     size: Some(18),
                     mtime: Some(2000),
+                    mtime_ns: None,
                     base_hash: Some(&hash_bytes(b"important-contract")),
                     remote_md5: None,
                     remote_rev: None,

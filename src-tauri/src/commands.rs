@@ -1,7 +1,8 @@
-use crate::{audit, auth, crypto, db, disk, drive, retention, sync, vault};
+use crate::{audit, auth, crypto, db, disk, drive, import, retention, sync, vault};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
@@ -12,6 +13,12 @@ const VAULT_DB_FILE: &str = "vault.db";
 
 #[derive(Default)]
 pub struct PendingVault(Mutex<Option<crypto::VaultKeys>>);
+
+#[derive(Clone, Default)]
+pub struct ImportControl {
+    busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
 
 #[derive(Default)]
 pub struct VaultSession(Mutex<Option<Zeroizing<[u8; 32]>>>);
@@ -96,6 +103,67 @@ pub fn get_sync_status(
         pending_changes: Some(status.pending_changes),
         last_sync_at: status.last_sync_at,
     })
+}
+
+#[tauri::command]
+pub async fn import_into_vault(
+    app: AppHandle,
+    control: State<'_, ImportControl>,
+    local_dir: String,
+    sources: Vec<String>,
+    conflict_policy: Option<String>,
+) -> Result<import::ImportReport, String> {
+    let trimmed_dir = local_dir.trim();
+    if trimmed_dir.is_empty() {
+        return Err("Choose a local sync folder before importing.".to_string());
+    }
+    let policy = import::ConflictPolicy::parse(conflict_policy.as_deref())?;
+    let source_paths: Vec<PathBuf> = sources
+        .into_iter()
+        .map(|source| source.trim().to_string())
+        .filter(|source| !source.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if source_paths.is_empty() {
+        return Err("Choose at least one file or folder to import.".to_string());
+    }
+    if control
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An import is already running.".to_string());
+    }
+    control.cancel.store(false, Ordering::SeqCst);
+    let root = PathBuf::from(trimmed_dir);
+    let cancel = Arc::clone(&control.cancel);
+    let app_for_task = app.clone();
+    let join_result = tauri::async_runtime::spawn_blocking(move || {
+        let mut last_emitted = 0usize;
+        let mut on_progress = |progress: &import::ImportProgress| {
+            let should_emit = progress.processed == 0
+                || progress.processed == progress.total
+                || progress.processed.saturating_sub(last_emitted) >= 25;
+            if should_emit {
+                last_emitted = progress.processed;
+                let _ = app_for_task.emit("import-progress", progress.clone());
+            }
+        };
+        import::import_paths(&root, &source_paths, policy, &cancel, &mut on_progress)
+    })
+    .await;
+    control.busy.store(false, Ordering::SeqCst);
+    control.cancel.store(false, Ordering::SeqCst);
+    match join_result {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(error) => Err(format!("Import task failed: {error}")),
+    }
+}
+
+#[tauri::command]
+pub fn cancel_import(control: State<'_, ImportControl>) -> Result<(), String> {
+    control.cancel.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -788,9 +856,11 @@ pub fn set_legal_hold(
     let audit_key = require_audit_key(&session)?;
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
+    let normalized = path_prefix.trim().replace('\\', "/");
+    let normalized = normalized.trim_matches('/');
     db_runtime
         .with_conn(|conn| {
-            retention::set_legal_hold(conn, &path_prefix, hold, now, &actor, &audit_key)
+            retention::set_legal_hold(conn, normalized, hold, now, &actor, &audit_key)
                 .map_err(|error| db::DbError::Integrity(error.to_string()))
         })
         .map_err(|error| error.to_string())

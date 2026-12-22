@@ -6,7 +6,12 @@ import type {
   RestoreMode,
   SyncStatus,
 } from "../types";
-import { relativeTime, syncStateLabel, type Tone } from "../lib/format";
+import {
+  autoSyncScheduleLabel,
+  relativeTime,
+  syncStateLabel,
+  type Tone,
+} from "../lib/format";
 import { Icon } from "../components/Icon";
 import {
   Badge,
@@ -162,6 +167,10 @@ export function OverviewPage({
               <p className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Icon name="clock" size={14} />
                 Last sync {relativeTime(status?.last_sync_at)}
+              </p>
+              <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Icon name="refresh" size={14} />
+                {autoSyncScheduleLabel(status?.last_sync_at)}
               </p>
               <div className="mt-5 flex flex-wrap items-center gap-2">
                 <button

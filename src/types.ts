@@ -115,5 +115,20 @@ export type AuthState = "signed_out" | "authorized" | "refreshing" | "auth_requi
 
 export type Page = "overview" | "files" | "trash" | "activity" | "settings";
 
+export type ImportProgress = {
+  total: number;
+  copied: number;
+  skipped: number;
+  renamed: number;
+  processed: number;
+};
+
+export type ImportReport = {
+  copied: number;
+  skipped: number;
+  renamed: number;
+  cancelled: boolean;
+};
+
 export type RestoreCredKind = "passphrase" | "recovery_key";
 export type RestoreMode = "download_all" | "on_demand";

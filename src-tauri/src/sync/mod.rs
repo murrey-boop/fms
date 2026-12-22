@@ -151,8 +151,19 @@ pub fn hash_bytes(input: &[u8]) -> String {
 }
 
 pub fn hash_file(path: &Path) -> Result<String, SyncError> {
-    let bytes = std::fs::read(path)?;
-    Ok(hash_bytes(&bytes))
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(128 * 1024, file);
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 pub fn is_ignored_filename(name: &str) -> bool {

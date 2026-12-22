@@ -22,6 +22,7 @@ export function SettingsPage({
   trash,
   holdPrefix,
   onHoldPrefix,
+  onPickHoldFolder,
   onLegalHold,
   vaultUnlocked,
   currentPassphrase,
@@ -55,6 +56,7 @@ export function SettingsPage({
   trash: FileRow[];
   holdPrefix: string;
   onHoldPrefix: (value: string) => void;
+  onPickHoldFolder: () => void;
   onLegalHold: (hold: boolean) => void;
   vaultUnlocked: boolean;
   currentPassphrase: string;
@@ -223,6 +225,22 @@ export function SettingsPage({
           <div className="flex items-start justify-between gap-4">
             <div>
               <p className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <Icon className="text-muted-foreground" name="refresh" size={15} />
+                Automatic sync
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                Runs every 8 hours (three times daily) while Vault Sync is open and unlocked,
+                plus after unlock and after large imports.
+              </p>
+            </div>
+            <Badge tone="primary">8h</Badge>
+          </div>
+
+          <div className="h-px bg-border" />
+
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p className="flex items-center gap-2 text-sm font-medium text-foreground">
                 <Icon className="text-muted-foreground" name="lock" size={15} />
                 Kiosk / shared-PC mode
               </p>
@@ -362,25 +380,42 @@ export function SettingsPage({
             >
               Folder or matter path
             </label>
-            <select
-              className={inputClass}
-              disabled={!vaultUnlocked}
-              id="legal-hold-prefix"
-              onChange={(event) => onHoldPrefix(event.target.value)}
-              value={holdPrefix}
-            >
-              <option value="">Select a folder from the vault tree…</option>
+            <div className="flex flex-wrap gap-2">
+              <input
+                className={cx(inputClass, "min-w-52 flex-1 font-mono")}
+                disabled={!vaultUnlocked}
+                id="legal-hold-prefix"
+                list="legal-hold-folders"
+                onChange={(event) => onHoldPrefix(event.target.value)}
+                placeholder="clients/acme or / for all files"
+                value={holdPrefix}
+              />
+              <button
+                className={btn.secondary}
+                disabled={!vaultUnlocked}
+                onClick={onPickHoldFolder}
+                type="button"
+              >
+                <Icon name="folder" size={15} />
+                Choose folder
+              </button>
+            </div>
+            <datalist id="legal-hold-folders">
+              <option value="/">Entire vault (all tracked files)</option>
               {holdFolders.map((folder) => (
-                <option key={folder} value={folder}>
-                  {folder}
-                </option>
+                <option key={folder} value={folder} />
               ))}
-            </select>
+            </datalist>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Pick a folder inside your local sync folder, type any relative path, or use{" "}
+              <span className="font-mono text-foreground">/</span> for every tracked file.
+              Empty folders work too: the hold applies to all matching paths as they sync.
+            </p>
           </div>
           <div className="flex flex-wrap gap-2">
             <button
               className={btn.secondary}
-              disabled={!holdPrefix || !vaultUnlocked}
+              disabled={!holdPrefix.trim() || !vaultUnlocked}
               onClick={() => onLegalHold(true)}
               type="button"
             >
@@ -389,11 +424,19 @@ export function SettingsPage({
             </button>
             <button
               className={btn.ghost}
-              disabled={!holdPrefix || !vaultUnlocked}
+              disabled={!holdPrefix.trim() || !vaultUnlocked}
               onClick={() => onLegalHold(false)}
               type="button"
             >
               Clear hold
+            </button>
+            <button
+              className={btn.ghost}
+              disabled={!vaultUnlocked}
+              onClick={() => onHoldPrefix("/")}
+              type="button"
+            >
+              Protect all files
             </button>
           </div>
 
@@ -499,6 +542,26 @@ export function SettingsPage({
             title="Data residency & privacy"
           />
           <div className="space-y-3 text-sm leading-relaxed text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/[0.06] px-3.5 py-3">
+              <div>
+                <p className="text-sm font-medium text-foreground">Google Drive</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Default provider · encrypted vault objects in your own Drive
+                </p>
+              </div>
+              <Badge tone={authorized ? "primary" : "neutral"}>
+                {authorized ? "Active" : "Primary"}
+              </Badge>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/35 px-3.5 py-3">
+              <div>
+                <p className="text-sm font-medium text-foreground">S3-compatible storage</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Second provider option · Cloudflare R2, Backblaze B2, AWS S3, Wasabi
+                </p>
+              </div>
+              <Badge tone="neutral">Planned</Badge>
+            </div>
             <p>
               Encrypted ciphertext is stored in your own Google Drive account, which Google may
               host outside Kenya. The vendor cannot read your files, file names, or keys.

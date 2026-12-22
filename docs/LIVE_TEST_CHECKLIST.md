@@ -4,7 +4,7 @@ This is the manual acceptance script for a real Google account and a clean
 Windows VM. Run the automated suites first (`cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test`, `npm run build`).
 
-## Current verification status (2026-12-19)
+## Current verification status (2026-12-22)
 
 - Automated validation passes on the current tree: `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings`, `cargo test` (including upload
@@ -157,3 +157,31 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
       and edit-plus-rename. Each rename must keep one tracked row (same id and
       version history), upload only the renamed content, trash the old remote
       object, and not create a conflict copy or a delete/upload pair.
+
+## 10. Setup wizard, auto-sync, bulk import, and branding
+
+- [ ] On a clean app-data profile (or after clearing the
+      `vault-sync:setup-complete:v1` localStorage entry), unlock the vault: the
+      mandatory production setup wizard must appear before the main shell.
+- [ ] Confirm "Complete setup & enter vault" stays disabled until Drive is
+      connected, a local folder is set, disk encryption is protected or the risk
+      checkbox is accepted, the first backup snapshot is created, retention is
+      saved, and the audit chain verifies. Relaunching after completion skips
+      the wizard on that device.
+- [ ] On the Overview page confirm the auto-sync line shows the next 8-hour
+      window after a sync; locking the vault pauses scheduling and unlocking
+      catches up immediately.
+- [ ] In Files, import nested files and a folder: confirm hidden files,
+      `Thumbs.db`, `*.tmp`, and symlinks are skipped, unsafe characters are
+      sanitized, the default "Skip existing" policy never overwrites, and
+      "Keep both" creates numbered copies. Confirm progress updates, Cancel
+      stops further copies, and sync starts automatically after an authorized
+      import.
+- [ ] In Settings, use "Choose folder" for legal hold to pick a nested folder
+      inside the local sync folder and confirm the relative prefix is filled;
+      confirm `/` protects all tracked files and a typed path containing `%`
+      or `_` matches literally.
+- [ ] Confirm Settings shows Google Drive as the active default provider and
+      S3-compatible storage as planned (not configurable in this build).
+- [ ] Confirm the custom ink/citron app icon appears in Explorer, the taskbar,
+      the system tray, and the installed MSI/NSIS shortcuts.

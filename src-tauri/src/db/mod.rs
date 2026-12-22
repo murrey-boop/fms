@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
         ),
         M::up("ALTER TABLE audit_log ADD COLUMN chain_version INTEGER NOT NULL DEFAULT 1;"),
         M::up("ALTER TABLE files ADD COLUMN local_file_id TEXT;"),
+        M::up("ALTER TABLE files ADD COLUMN mtime_ns INTEGER;"),
     ])
 }
 
@@ -126,6 +127,7 @@ pub struct TrackedFile {
     pub local_file_id: Option<String>,
     pub size: Option<i64>,
     pub mtime: Option<i64>,
+    pub mtime_ns: Option<i64>,
     pub base_hash: Option<String>,
     pub remote_md5: Option<String>,
     pub remote_rev: Option<String>,
@@ -719,7 +721,7 @@ fn query_file_records(conn: &Connection, sql: &str) -> Result<Vec<FileRecord>, D
 
 pub fn list_tracked_files(conn: &Connection) -> Result<Vec<TrackedFile>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, rel_path, remote_id, object_uuid, local_file_id, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at, legal_hold FROM files ORDER BY rel_path ASC",
+        "SELECT id, rel_path, remote_id, object_uuid, local_file_id, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at, legal_hold, mtime_ns FROM files ORDER BY rel_path ASC",
     )?;
     let rows = stmt.query_map([], |row| {
         let version: i64 = row.get(10)?;
@@ -732,6 +734,7 @@ pub fn list_tracked_files(conn: &Connection) -> Result<Vec<TrackedFile>, DbError
             local_file_id: row.get(4)?,
             size: row.get(5)?,
             mtime: row.get(6)?,
+            mtime_ns: row.get(14)?,
             base_hash: row.get(7)?,
             remote_md5: row.get(8)?,
             remote_rev: row.get(9)?,
@@ -750,6 +753,7 @@ pub struct UpsertTrackedFile<'a> {
     pub object_uuid: Option<&'a str>,
     pub size: Option<i64>,
     pub mtime: Option<i64>,
+    pub mtime_ns: Option<i64>,
     pub base_hash: Option<&'a str>,
     pub remote_md5: Option<&'a str>,
     pub remote_rev: Option<&'a str>,
@@ -764,13 +768,14 @@ pub fn upsert_tracked_file(
     file: &UpsertTrackedFile<'_>,
 ) -> Result<i64, DbError> {
     conn.execute(
-        "INSERT INTO files (rel_path, remote_id, object_uuid, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        "INSERT INTO files (rel_path, remote_id, object_uuid, size, mtime, base_hash, remote_md5, remote_rev, version, state, deleted_at, updated_at, mtime_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(rel_path) DO UPDATE SET
            remote_id = excluded.remote_id,
            object_uuid = excluded.object_uuid,
            size = excluded.size,
            mtime = excluded.mtime,
+           mtime_ns = excluded.mtime_ns,
            base_hash = excluded.base_hash,
            remote_md5 = excluded.remote_md5,
            remote_rev = excluded.remote_rev,
@@ -790,7 +795,8 @@ pub fn upsert_tracked_file(
             file.version as i64,
             file.state,
             file.deleted_at,
-            file.updated_at
+            file.updated_at,
+            file.mtime_ns
         ],
     )?;
     let id: i64 = conn.query_row(

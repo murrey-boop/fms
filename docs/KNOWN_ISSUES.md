@@ -55,6 +55,29 @@ the same check.
 The Windows MSI/NSIS artifact produced by CI is unsigned until an Authenticode
 certificate is configured. Sign before distribution.
 
+## S3-compatible storage is planned, not implemented
+
+Google Drive is the active default provider. The Settings page shows
+S3-compatible storage (Cloudflare R2, Backblaze B2, AWS S3, Wasabi) as the
+planned second provider; provider selection, credential UX, and S3 API support
+are not implemented in this build. Cloudinary is intentionally not part of the
+design.
+
+## In-app auto-sync only runs while the app is open and unlocked
+
+The approved sync model is an in-app 8-hour timer while Vault Sync is open in
+the tray/window, the vault is unlocked, Drive is authorized, and a local folder
+is configured. Quitting the app, locking the vault, or revoking Drive pauses or
+stops automatic sync until the next unlock/manual sync; no Windows Task
+Scheduler job or headless service is installed.
+
+## Setup wizard completion is per-device
+
+The mandatory production setup checklist is remembered with a small
+`localStorage` marker on the current Windows profile/app data. Clearing app
+data or using another device/profile shows the wizard again; it is not synced
+through Drive and does not store secrets.
+
 ## Lost credentials are unrecoverable
 
 If both the vault passphrase and the recovery key are lost, the vault contents

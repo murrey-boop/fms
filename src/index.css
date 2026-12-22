@@ -171,9 +171,13 @@
   pointer-events: none;
 }
 
-.app-canvas > * {
+.app-canvas > :not(aside) {
   position: relative;
   z-index: 1;
+}
+
+.app-canvas > aside {
+  z-index: 2;
 }
 
 .animate-rise {

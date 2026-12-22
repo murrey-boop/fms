@@ -20,6 +20,10 @@ Phases 1–7 and the follow-up hardening phases A–E are implemented:
 - Keyed BLAKE3 v2 audit hash chain using the `audit` HKDF subkey, legacy v1 chain migration, chain-head display/export, and UI/security documentation that the log is tamper-evident (not tamper-proof) and app-observed only
 - Retention policy, soft-delete Trash, version pruning, permanent purge, legal hold, and a scheduled maintenance loop (hourly plus after unlock/restore) that purges expired trash and prunes expired versions
 - Safety hardening: native folder/save dialogs, default absolute sync folder under Documents (`VaultSync`), best-effort BitLocker notice for the plaintext local sync folder, single-instance lock, opt-in start-with-Windows autostart, and kiosk/shared-PC lock (flush sync, lock vault, remove tokens and cached DB key from keyring, optional plaintext cache removal)
+- Bulk import of selected files or folders into the local sync folder with Windows-safe sanitized paths, symlink/hidden/system-junk skipping, `skip` (default) or numbered `rename` collision handling, cancellable progress events, and automatic follow-up sync
+- Mandatory first-run production setup checklist after unlock (Drive connection, local folder, disk-encryption review or explicit risk acceptance, first encrypted backup snapshot, retention policy saved, audit-chain verification, and 8-hour auto-sync acknowledgement) with a per-device completion marker
+- In-app 8-hour automatic sync while Vault Sync is open, unlocked, Drive-authorized, and configured with a local folder (plus catch-up after unlock, after imports, and manual sync); custom ink/citron desktop icon set generated from `src-tauri/icons/app-icon.svg`
+- Storage-provider direction: Google Drive is the active default provider; S3-compatible storage (Cloudflare R2, Backblaze B2, AWS S3, Wasabi) is the planned second provider; Cloudinary is intentionally not part of the design
 - Optional `PublishProvider` boundary (disabled by default; explicit unencrypted confirmation)
 - GitHub Actions CI for Ubuntu and Windows (`fmt`, `clippy`, `test`, `npm build`, `cargo audit`) plus an unsigned Windows MSI/NSIS artifact job
 - Compliance and privacy documentation (`docs/COMPLIANCE.md`, `docs/PRIVACY_NOTICE.md`)
@@ -143,7 +147,7 @@ Remaining manual verification:
 
 - [ ] Sign Windows MSI/NSIS installer with an Authenticode certificate before distribution
 - [ ] Complete live Google OAuth revoke/reconnect, second-machine conflict, and clean-VM disaster restore (`docs/LIVE_TEST_CHECKLIST.md`)
-- [ ] Manual Windows checks for Credential Manager chunking/rotation, reserved names/sharing retries, remote `data/*.vault` removal fallback, kiosk lock, and audit tamper/retention behavior
+- [ ] Manual Windows checks for the mandatory setup wizard, 8-hour auto-sync schedule, bulk import (collision policies, sanitization, cancellation), legal-hold folder picker/typed paths, custom app icon in Explorer/taskbar/tray, Credential Manager chunking/rotation, reserved names/sharing retries, remote `data/*.vault` removal fallback, kiosk lock, and audit tamper/retention behavior
 
 ## Architecture, security, compliance, and UI docs
 

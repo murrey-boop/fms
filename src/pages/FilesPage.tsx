@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { FileRow, FileVersionRow } from "../types";
+import type { FileRow, FileVersionRow, ImportProgress } from "../types";
 import {
   fileStateMeta,
   formatBytes,
@@ -19,19 +19,35 @@ import {
   PageHeader,
   btn,
   cx,
+  inputClass,
 } from "../components/ui";
 
 type FileFilter = "all" | "attention" | "synced" | "held";
+type ImportConflictPolicy = "skip" | "rename";
 
 export function FilesPage({
   files,
   onSoftDelete,
+  importBusy,
+  importProgress,
+  importMessage,
+  onImportFiles,
+  onImportFolder,
+  onCancelImport,
 }: {
   files: FileRow[];
   onSoftDelete: (relPath: string) => Promise<void>;
+  importBusy: boolean;
+  importProgress: ImportProgress | null;
+  importMessage: string | null;
+  onImportFiles: (policy: ImportConflictPolicy) => void;
+  onImportFolder: (policy: ImportConflictPolicy) => void;
+  onCancelImport: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<FileFilter>("all");
+  const [conflictPolicy, setConflictPolicy] =
+    useState<ImportConflictPolicy>("skip");
   const [selectedFile, setSelectedFile] = useState<FileRow | null>(null);
   const [versions, setVersions] = useState<FileVersionRow[]>([]);
   const [versionsLoading, setVersionsLoading] = useState(false);
@@ -122,10 +138,103 @@ export function FilesPage({
             {files.length} tracked
           </Badge>
         }
-        description="The local encrypted index of every working file. Move a file to Trash to hide it from the active set without erasing its history."
+        description="The local encrypted index of every working file. Import large folders, then let Vault Sync encrypt and upload in the background."
         eyebrow="Working set"
         title="Files"
       />
+
+      <Card className="space-y-3 p-4 sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Icon className="text-primary" name="plus" size={16} />
+              Bulk import into the vault
+            </h2>
+            <p className="mt-1 max-w-xl text-xs leading-relaxed text-muted-foreground">
+              Copy whole folders or selected files into your local sync folder. Nested paths
+              are sanitized for Windows, hidden/system junk and symlinks are skipped, and
+              sync starts automatically when the import finishes.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="space-y-1">
+              <span className="block text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+                If a file exists
+              </span>
+              <select
+                className={cx(inputClass, "min-w-32 py-2 text-xs")}
+                disabled={importBusy}
+                onChange={(event) =>
+                  setConflictPolicy(event.target.value as ImportConflictPolicy)
+                }
+                value={conflictPolicy}
+              >
+                <option value="skip">Skip existing</option>
+                <option value="rename">Keep both</option>
+              </select>
+            </label>
+            <button
+              className={btn.primary}
+              disabled={importBusy}
+              onClick={() => onImportFiles(conflictPolicy)}
+              type="button"
+            >
+              <Icon name="file" size={15} />
+              Import files
+            </button>
+            <button
+              className={btn.secondary}
+              disabled={importBusy}
+              onClick={() => onImportFolder(conflictPolicy)}
+              type="button"
+            >
+              <Icon name="folder" size={15} />
+              Import folder
+            </button>
+            {importBusy && (
+              <button className={btn.ghost} onClick={onCancelImport} type="button">
+                Cancel
+              </button>
+            )}
+          </div>
+        </div>
+
+        {importBusy && importProgress && (
+          <div className="space-y-1.5 rounded-xl border border-border bg-muted/35 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>
+                Importing {importProgress.processed} of {importProgress.total || "…"} files
+                {" · "}
+                {importProgress.copied} copied
+                {importProgress.renamed > 0 ? ` (${importProgress.renamed} renamed)` : ""}
+                {importProgress.skipped > 0 ? ` · ${importProgress.skipped} skipped` : ""}
+              </span>
+              <span className="font-mono text-[10px]">
+                {importProgress.total > 0
+                  ? `${Math.min(100, Math.round((importProgress.processed / importProgress.total) * 100))}%`
+                  : "Scanning…"}
+              </span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-border">
+              <div
+                className="h-full rounded-full bg-primary transition-[width] duration-200"
+                style={{
+                  width:
+                    importProgress.total > 0
+                      ? `${Math.min(100, (importProgress.processed / importProgress.total) * 100)}%`
+                      : "12%",
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {importMessage && (
+          <Callout icon="checkCircle" tone="success">
+            {importMessage}
+          </Callout>
+        )}
+      </Card>
 
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="relative w-full max-w-md">
@@ -173,7 +282,18 @@ export function FilesPage({
       <Card className="overflow-hidden">
         {files.length === 0 ? (
           <EmptyState
-            description="Place files in your local sync folder, then run Sync now. New files are encrypted locally before they are uploaded to Google Drive."
+            action={
+              <button
+                className={btn.primary}
+                disabled={importBusy}
+                onClick={() => onImportFolder(conflictPolicy)}
+                type="button"
+              >
+                <Icon name="folder" size={15} />
+                Import a folder
+              </button>
+            }
+            description="Place files in your local sync folder, or use Import above. New files are encrypted locally before they are uploaded to Google Drive."
             icon="files"
             title="No files indexed yet"
           />

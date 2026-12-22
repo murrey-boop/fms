@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod db;
 pub mod disk;
 pub mod drive;
+pub mod import;
 pub mod paths;
 pub mod publish;
 pub mod retention;
@@ -36,6 +37,7 @@ pub fn run() -> Result<(), tauri::Error> {
         .manage(auth::AuthRuntime::default())
         .manage(db::DbRuntime::default())
         .manage(sync::engine::SyncController::default())
+        .manage(commands::ImportControl::default())
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "Show Vault Sync", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -97,6 +99,8 @@ pub fn run() -> Result<(), tauri::Error> {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_sync_status,
+            commands::import_into_vault,
+            commands::cancel_import,
             commands::get_db_open_status,
             commands::retry_db_open,
             commands::move_damaged_database_aside,

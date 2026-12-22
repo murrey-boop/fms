@@ -116,7 +116,9 @@ This document tracks implementation decisions from the project brief security mo
     the machine and vault keys could still alter local data.
   - Legal hold blocks permanent deletion and version pruning; the retention
     scheduler runs expired-trash purge and version pruning at startup, hourly,
-    and after unlock/restore, skipping held files.
+    and after unlock/restore, skipping held files. Legal-hold prefixes are
+    normalized and SQL `LIKE` wildcards (`%`, `_`, `\`) are escaped so typed
+    matter paths match literally; `/` applies the hold to all tracked files.
   - Optional media publishing (`publish/`) is disabled by default
     (`DisabledPublishProvider`), contains no API secrets, and requires explicit
     confirmation that published media is unencrypted.
@@ -132,11 +134,33 @@ This document tracks implementation decisions from the project brief security mo
     on SSDs is best-effort, not guaranteed.
   - Single-instance plugin prevents two processes racing on the database.
   - Optional start-with-Windows autostart is off by default and user-controlled.
+- Bulk import, auto-sync, and setup wizard:
+  - `import_into_vault` copies user-selected files/folders into the plaintext
+    local sync folder with sanitized relative paths, skipping symlinks, hidden
+    names, ignored temp/OS junk (`Thumbs.db`, `desktop.ini`, `~$*`, `*.tmp`,
+    `*.part`), and sources located inside the sync folder. Copies use temporary
+    files plus no-clobber persistence (default `skip`; optional numbered
+    `rename`), never overwrite an existing destination, and report progress via
+    events without exposing file contents.
+  - The mandatory first-run setup wizard records only a per-device boolean
+    completion marker in `localStorage`; it performs real backend operations
+    (Drive connection, backup snapshot, retention save, audit verification) and
+    requires explicit acceptance if disk encryption is unprotected or unknown.
+  - In-app 8-hour auto-sync uses the same `sync_now` pipeline and auth/session
+    checks while Vault Sync is open, unlocked, Drive-authorized, and configured
+    with a local folder; it does not add a background service or change the
+    crypto model. Locking pauses scheduling.
+  - Local BLAKE3 hash reuse only skips re-reading a file when persisted file
+    identity, byte size, and nanosecond mtime all still match; all other files
+    are streamed through BLAKE3 before upload comparison.
 - Hardening:
   - No `unwrap()` in non-test Rust code, `clippy -- -D warnings` clean, and
     `cargo fmt --check` clean.
   - GitHub Actions CI checks Ubuntu and Windows builds and runs `cargo audit`
-    plus an unsigned Windows installer job.
+    plus an unsigned Windows installer job. CI actions use Node-24-compatible
+    majors while the app builds on Node 22.
+  - Desktop icon assets (`src-tauri/icons/`) are generated from the ink/citron
+    `app-icon.svg` brand mark; no default framework icon remains.
 
 ## Security decisions to enforce in implementation
 

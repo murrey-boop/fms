@@ -189,16 +189,25 @@ pub fn set_legal_hold(
     actor: &str,
     audit_key: &[u8; 32],
 ) -> Result<usize, RetentionError> {
-    let pattern = if path_prefix.ends_with('/') {
-        format!("{path_prefix}%")
-    } else {
-        format!("{path_prefix}/%")
-    };
     let flag = if hold { 1 } else { 0 };
-    let updated = conn.execute(
-        "UPDATE files SET legal_hold = ?1, updated_at = ?2 WHERE rel_path = ?3 OR rel_path LIKE ?4",
-        params![flag, now, path_prefix, pattern],
-    )?;
+    let normalized = path_prefix.trim().replace('\\', "/");
+    let normalized = normalized.trim_matches('/').to_string();
+    let updated = if normalized.is_empty() || normalized == "." {
+        conn.execute(
+            "UPDATE files SET legal_hold = ?1, updated_at = ?2",
+            params![flag, now],
+        )?
+    } else {
+        let escaped = normalized
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}/%");
+        conn.execute(
+            "UPDATE files SET legal_hold = ?1, updated_at = ?2 WHERE rel_path = ?3 OR rel_path LIKE ?4 ESCAPE '\\'",
+            params![flag, now, normalized, pattern],
+        )?
+    };
     let event = if hold {
         "legal_hold_set"
     } else {
@@ -210,7 +219,11 @@ pub fn set_legal_hold(
         now,
         actor,
         event,
-        Some(path_prefix),
+        Some(if normalized.is_empty() {
+            "/"
+        } else {
+            &normalized
+        }),
         "ok",
         Some(&format!("affected={updated}")),
     )?;
@@ -653,6 +666,7 @@ mod tests {
                 object_uuid: None,
                 size: Some(10),
                 mtime: Some(10),
+                mtime_ns: None,
                 base_hash: Some("h"),
                 remote_md5: None,
                 remote_rev: None,
@@ -723,6 +737,48 @@ mod tests {
         // Held file can still be restored from trash
         restore_from_trash(&conn, "clients/held/contract.pdf", 200, "admin", &AUDIT_KEY)
             .expect("restore");
+    }
+
+    #[test]
+    fn legal_hold_prefix_escapes_like_wildcards_and_root_holds_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = db::open_or_create(&dir.path().join("ret.db"), &[0x35u8; 32]).expect("open");
+        upsert_file(&conn, "clients/acme/contract.pdf", "r-acme");
+        upsert_file(&conn, "clients/acme_hold/note.txt", "r-acme-hold");
+        upsert_file(&conn, "clients/other/note.txt", "r-other");
+
+        let held = set_legal_hold(&conn, "clients/acme_%", true, 100, "admin", &AUDIT_KEY)
+            .expect("literal hold");
+        assert_eq!(held, 0);
+
+        let held = set_legal_hold(&conn, "clients/acme", true, 110, "admin", &AUDIT_KEY)
+            .expect("folder hold");
+        assert_eq!(held, 1);
+        let acme_held: i64 = conn
+            .query_row(
+                "SELECT legal_hold FROM files WHERE rel_path = 'clients/acme/contract.pdf'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query acme");
+        let acme_hold_held: i64 = conn
+            .query_row(
+                "SELECT legal_hold FROM files WHERE rel_path = 'clients/acme_hold/note.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query acme hold");
+        let other_held: i64 = conn
+            .query_row(
+                "SELECT legal_hold FROM files WHERE rel_path = 'clients/other/note.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query other");
+        assert_eq!((acme_held, acme_hold_held, other_held), (1, 0, 0));
+
+        let all = set_legal_hold(&conn, "/", true, 120, "admin", &AUDIT_KEY).expect("root hold");
+        assert_eq!(all, 3);
     }
 
     #[tokio::test]
