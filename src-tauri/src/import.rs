@@ -520,7 +520,22 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_top_level_names_and_rejects_source_inside_vault() {
+    fn rejects_source_inside_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = dir.path().join("VaultSync");
+        let nested = vault.join("nested");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_progress: &ImportProgress| {};
+        let result = import_paths(&vault, &[nested], ConflictPolicy::Skip, &cancel, &mut noop);
+        assert!(matches!(result, Err(ImportError::SourceInsideVault)));
+    }
+
+    // Windows forbids creating source names containing `<`, `>`, or `?`;
+    // path-sanitization behavior itself is covered by the `paths` tests.
+    #[cfg(not(windows))]
+    #[test]
+    fn sanitizes_top_level_names() {
         let dir = tempfile::tempdir().expect("tempdir");
         let vault = dir.path().join("VaultSync");
         let source = dir.path().join("<bad>?.txt");
@@ -534,11 +549,6 @@ mod tests {
             std::fs::read(vault.join("bad.txt")).expect("sanitized"),
             b"clean-me"
         );
-
-        let nested = vault.join("nested");
-        std::fs::create_dir_all(&nested).expect("mkdir");
-        let result = import_paths(&vault, &[nested], ConflictPolicy::Skip, &cancel, &mut noop);
-        assert!(matches!(result, Err(ImportError::SourceInsideVault)));
     }
 
     #[test]
