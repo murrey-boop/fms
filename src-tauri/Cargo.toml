@@ -45,6 +45,8 @@ tempfile = "3"
 async-trait = "0.1"
 keyring = { version = "3", features = ["apple-native", "crypto-rust", "sync-secret-service", "windows-native"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+http = "1"
+rust-s3 = { version = "0.39.0", default-features = false, features = ["tokio-rustls-tls", "fail-on-err"] }
 url = "2"
 zxcvbn = "3"
 trash = "5"

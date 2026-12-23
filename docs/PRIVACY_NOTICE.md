@@ -4,7 +4,7 @@
 
 > Customize the bracketed fields before sharing with clients/patients/employees.
 
-**[Organization Name]** stores confidential documents locally on our office computers and backs up encrypted copies to our own **[Google Workspace / Google Drive]** account using **Vault Sync**.
+**Vault-sync stores confidential documents locally on our office computers and backs up encrypted copies to our own **[Google Workspace / Google Drive]** account using **Vault Sync**.
 
 - **Encryption:** Documents and file names are encrypted on our computer before upload. Neither Google nor the software vendor can read the contents or file names.
 - **Cross-border storage:** Encrypted backups are stored in Google Drive, which may be hosted outside Kenya.

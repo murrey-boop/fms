@@ -13,7 +13,7 @@ const DRIVE_API: &str = "https://www.googleapis.com/drive/v3/";
 const DRIVE_UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3/";
 const DRIVE_FIELDS: &str =
     "id,name,mimeType,md5Checksum,headRevisionId,size,parents,trashed,appProperties";
-const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
+pub const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 const UPLOAD_CHUNK_BYTES: usize = 1024 * 1024; // Multiple of 256 KiB required by Drive resumable API.
 
 #[derive(Debug, Error)]
@@ -26,6 +26,14 @@ pub enum DriveError {
     MissingUploadLocation,
     #[error("Drive API returned a non-success status: {0}")]
     Status(StatusCode),
+    #[error("storage service returned HTTP {0}")]
+    StorageStatus(u16),
+    #[error("storage object was not found")]
+    NotFound,
+    #[error("storage service request failed")]
+    StorageUnavailable,
+    #[error("storage configuration is invalid")]
+    InvalidConfiguration,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

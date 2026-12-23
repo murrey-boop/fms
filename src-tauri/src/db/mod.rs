@@ -944,6 +944,24 @@ pub fn set_queue_status(
     Ok(())
 }
 
+/// Clears provider-specific sync state and remote mappings before switching
+/// storage providers. Active local files are marked dirty so they upload to
+/// the newly selected provider; soft-deleted and remotely deleted rows keep
+/// their deletion state but drop stale remote identifiers.
+pub fn reset_remote_mappings(conn: &Connection) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM sync_state", [])?;
+    tx.execute("DELETE FROM sync_queue", [])?;
+    tx.execute(
+        "UPDATE files SET remote_id = NULL, remote_md5 = NULL, remote_rev = NULL,
+         state = CASE WHEN deleted_at IS NULL THEN 'dirty' ELSE state END",
+        [],
+    )?;
+    tx.execute("UPDATE file_versions SET remote_id = NULL", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn get_sync_state(conn: &Connection, key: &str) -> Result<Option<String>, DbError> {
     match conn.query_row(
         "SELECT value FROM sync_state WHERE key = ?1",

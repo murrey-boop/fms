@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vault Sync — Offline-First Encrypted File Manager</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { max-width: 760px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; }
+    header { border-bottom: 1px solid #cbd5e1; padding-bottom: 1rem; margin-bottom: 2rem; }
+    nav a { margin-right: 1rem; color: #1d4ed8; text-decoration: none; }
+    nav a:hover { text-decoration: underline; }
+    h1 { margin-bottom: 0.25rem; }
+    .subtitle { color: #64748b; margin-top: 0; }
+    footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #cbd5e1; font-size: 0.875rem; color: #64748b; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Vault Sync</h1>
+    <p class="subtitle">Offline-first, client-side encrypted Windows file manager</p>
+    <nav>
+      <a href="./index.html">Home</a>
+      <a href="./privacy.html">Privacy Policy</a>
+      <a href="./terms.html">Terms of Service</a>
+    </nav>
+  </header>
+
+  <main>
+    <h2>Overview</h2>
+    <p>
+      <strong>Vault Sync</strong> is a desktop application built with Tauri and Rust that keeps a local
+      folder on your Windows computer synchronized with your own Google Drive account when an
+      internet connection is available.
+    </p>
+
+    <h2>Key Principles</h2>
+    <ul>
+      <li><strong>Offline-first:</strong> Your files live locally and remain fully accessible without internet access.</li>
+      <li><strong>Zero-knowledge encryption:</strong> Files and file names are encrypted on your computer using XChaCha20-Poly1305 before upload.</li>
+      <li><strong>Least-privilege Google Drive access:</strong> Vault Sync requests only the <code>https://www.googleapis.com/auth/drive.file</code> scope, accessing only the encrypted files and backup metadata it creates inside its <code>VaultSync</code> folder.</li>
+      <li><strong>No vendor servers:</strong> There are no vendor servers, telemetry, or analytics.</li>
+    </ul>
+
+    <h2>Contact</h2>
+    <p>Developer support: <a href="mailto:murrithimaina@gmail.com">murrithimaina@gmail.com</a></p>
+  </main>
+
+  <footer>
+    <p>&copy; 2026 Vault Sync · <a href="./privacy.html">Privacy Policy</a> · <a href="./terms.html">Terms of Service</a></p>
+  </footer>
+</body>
+</html>
