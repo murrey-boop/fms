@@ -19,6 +19,7 @@ export function Shell({
   trashCount,
   pendingChanges,
   authState,
+  providerLabel,
   onLock,
   children,
 }: {
@@ -28,6 +29,7 @@ export function Shell({
   trashCount: number;
   pendingChanges: number | null;
   authState: AuthState;
+  providerLabel: string;
   onLock: () => void;
   children: ReactNode;
 }) {
@@ -122,7 +124,7 @@ export function Shell({
                 )}
               />
               <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-sidebar-foreground">
-                Google Drive
+                {providerLabel}
               </span>
             </div>
             <p className="mt-1.5 text-xs text-sidebar-muted">

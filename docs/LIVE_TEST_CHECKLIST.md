@@ -163,8 +163,8 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
 - [ ] On a clean app-data profile (or after clearing the
       `vault-sync:setup-complete:v1` localStorage entry), unlock the vault: the
       mandatory production setup wizard must appear before the main shell.
-- [ ] Confirm "Complete setup & enter vault" stays disabled until Drive is
-      connected, a local folder is set, disk encryption is protected or the risk
+- [ ] Confirm "Complete setup & enter vault" stays disabled until the active
+      storage provider is connected, a local folder is set, disk encryption is protected or the risk
       checkbox is accepted, the first backup snapshot is created, retention is
       saved, and the audit chain verifies. Relaunching after completion skips
       the wizard on that device.
@@ -182,6 +182,19 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
       confirm `/` protects all tracked files and a typed path containing `%`
       or `_` matches literally.
 - [ ] Confirm Settings shows Google Drive as the active default provider and
-      S3-compatible storage as planned (not configurable in this build).
+      S3-compatible storage with a configuration form for Cloudflare R2,
+      Backblaze B2, AWS S3, and Wasabi.
+- [ ] With a disposable S3-compatible bucket, save R2/B2/AWS/Wasabi settings and
+      confirm "Test connection & save" verifies list access before storing
+      credentials. Confirm keys are never shown again in the UI.
+- [ ] Upload, download, and delete files against the S3 bucket; confirm objects
+      live under the configured prefix + `VaultSync/`, `.vault` objects use the
+      encoded unique key and logical UUID name, and folder markers appear only
+      for empty folders.
+- [ ] Switch from Google Drive to S3 (and back) with an existing vault/DB and
+      confirm the UI warning, local sync state reset, dirty active files, and
+      full re-upload to the newly active provider.
+- [ ] Create a backup, verify vault, restore from backup, and purge trash on the
+      S3 provider.
 - [ ] Confirm the custom ink/citron app icon appears in Explorer, the taskbar,
       the system tray, and the installed MSI/NSIS shortcuts.

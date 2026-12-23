@@ -21,6 +21,7 @@ Rust modules live in `src-tauri/src/`:
 - `db/` SQLCipher-encrypted connection (`DbRuntime`), explicit DB-open state machine, OS-keyring DB key provider (`DbKeyStore`), startup keyring probe, safe non-secret diagnostics, integrity checks, migrations, move-aside recovery, and status/file queries
 - `disk/` best-effort BitLocker protection check for the sync folder volume (Windows PowerShell/CIM; `unknown` elsewhere)
 - `drive/` Google Drive v3 integration (`DriveApi` trait, chunked resumable upload, folder discovery, download, changes, trash)
+- `storage/` provider settings (`storage-settings.json`, non-secret config only), OS-keyring S3 credential store (chunked for Windows), S3-compatible adapter for Cloudflare R2, Backblaze B2, AWS S3, and Wasabi, and the `StorageClient` enum that dispatches every `DriveApi` call to Google or S3
 - `import/` bulk import of user-selected files/folders into the local sync folder with path sanitization, ignored-name/symlink skipping, `skip`/`rename` collision handling, atomic no-clobber writes, cancellation, and progress callbacks/events
 - `paths/` Windows-safe path sanitization preserving extensions on reserved names, `\\?\` extended-length path helpers, sharing-violation retry detection
 - `sync/` watcher, BLAKE3 hashing, 9-row conflict decision matrix (`matrix.rs`), retry/backoff policy (`retry.rs`), single-flight sync runner with crash recovery, ciphertext quarantine, OS Recycle Bin integration via the `trash` crate with app-managed fallback, file-identity rename detection (`engine.rs`), streaming file hashing with identity/size/mtime hash reuse for unchanged local files, and best-effort plaintext cache removal
@@ -33,10 +34,10 @@ Rust modules live in `src-tauri/src/`:
 
 ## First-run setup, auto-sync, and import flow
 
-- After a vault is unlocked, the frontend shows a mandatory production setup wizard until the per-device completion marker is stored in `localStorage` (`vault-sync:setup-complete:v1`). The wizard requires: Google Drive connected, local sync folder selected, volume disk-encryption protected or explicit risk acceptance, first encrypted backup snapshot created, retention policy saved, and audit chain verified. The 8-hour auto-sync step is always acknowledged by completion.
-- In-app auto-sync is a frontend scheduler: while the app is open, the vault is unlocked, Drive is authorized, a local folder is configured, and setup is complete, it schedules the next sync from `SyncStatus.last_sync_at` (+8 hours). It also triggers once after unlock, after imports that copied files, and via manual `Sync now`. Locking, quitting, or losing Drive authorization pauses it. No Windows Task Scheduler or headless sync service is installed.
+- After a vault is unlocked, the frontend shows a mandatory production setup wizard until the per-device completion marker is stored in `localStorage` (`vault-sync:setup-complete:v1`). The wizard requires: an active storage provider connected (Google Drive or S3-compatible), local sync folder selected, volume disk-encryption protected or explicit risk acceptance, first encrypted backup snapshot created, retention policy saved, and audit chain verified. The 8-hour auto-sync step is always acknowledged by completion.
+- In-app auto-sync is a frontend scheduler: while the app is open, the vault is unlocked, Drive is authorized, a local folder is configured, and setup is complete, it schedules the next sync from `SyncStatus.last_sync_at` (+8 hours). It also triggers once after unlock, after imports that copied files, and via manual `Sync now`. Locking, quitting, or losing storage authorization pauses it. No Windows Task Scheduler or headless sync service is installed.
 - `import_into_vault` runs copying on a blocking task with `ImportControl` single-import guard and cancellation flag. It emits `import-progress` events (`total`, `copied`, `skipped`, `renamed`, `processed`), sanitizes relative paths, skips symlinks/hidden/system junk and source paths inside the vault, writes temp files then persists with no-clobber semantics, and never overwrites existing destination files (`skip` default; `rename` creates numbered copies).
-- Local hash reuse stores `files.mtime_ns` (migration adds the column) and reuses `base_hash` only when file identity, size, and nanosecond mtime all match; otherwise it streams the file through BLAKE3. Drive change sync uses persisted `changes_page_token` deltas.
+- Local hash reuse stores `files.mtime_ns` (migration adds the column) and reuses `base_hash` only when file identity, size, and nanosecond mtime all match; otherwise it streams the file through BLAKE3. Remote change sync uses persisted `changes_page_token` deltas (Google change pages or S3 snapshot tokens).
 
 ## Process model & managed state
 
@@ -51,17 +52,17 @@ Rust modules live in `src-tauri/src/`:
 `DbRuntime::open_if_needed` is serialized so concurrent commands cannot open the
 database in parallel. The first open produces one state, and failures are cached
 without retrying on every command until the user explicitly calls
-`retry_db_open`, restores from Drive, or confirms `move_damaged_database_aside`:
+`retry_db_open`, restores from remote storage, or confirms `move_damaged_database_aside`:
 
 | State | Meaning | Allowed action |
 | --- | --- | --- |
 | `Unopened` | No open attempted yet | Call `open_if_needed` |
 | `Fresh` | No DB file existed; a new random 256-bit key was generated and stored, and the DB was created | Use normally |
 | `Ready` | Existing DB authenticated with the stored key and passed `integrity_check` | Use normally |
-| `KeyMissing` | DB file exists but the keyring has no key | Restore from Drive, retry, or move aside after confirmation |
-| `WrongKey` | DB file exists but page authentication failed with the stored key | Restore from Drive, retry, or move aside after confirmation |
-| `NotEncrypted` | DB file starts with plaintext `SQLite format 3\0` header | Restore from Drive, retry, or move aside after confirmation |
-| `Corrupt` | Key authenticated but `integrity_check` or migration failed | Restore from Drive, retry, or move aside after confirmation |
+| `KeyMissing` | DB file exists but the keyring has no key | Restore from remote storage, retry, or move aside after confirmation |
+| `WrongKey` | DB file exists but page authentication failed with the stored key | Restore from remote storage, retry, or move aside after confirmation |
+| `NotEncrypted` | DB file starts with plaintext `SQLite format 3\0` header | Restore from remote storage, retry, or move aside after confirmation |
+| `Corrupt` | Key authenticated but `integrity_check` or migration failed | Restore from remote storage, retry, or move aside after confirmation |
 | `SecureStorageUnavailable` | Keyring write/read/delete self-test or key lookup failed | Fix/unlock OS keyring and retry; no throwaway key is generated |
 | `OpenFailed` | Filesystem/I/O failure opening the DB | Inspect path/permissions and retry |
 
@@ -100,7 +101,7 @@ Kiosk mode makes sign-out and the 10-minute idle lock flush a best-effort
 `sync_now`, clear the in-memory master key, delete OAuth tokens and the cached
 database key from the OS credential store, and optionally overwrite/remove the
 local plaintext sync folder before locking. Because tokens and the DB key are
-removed, the next user must sign in and restore from Drive.
+removed, the next user must sign in and restore from remote storage.
 
 ## Implemented through Phase 7 and hardening phases A–E
 
@@ -129,7 +130,7 @@ removed, the next user must sign in and restore from Drive.
      `auth_required`).
    - Tokens stored in OS credential storage with chunking above the Windows
      Credential Manager limit.
-   - Drive v3 API constrained to `drive.file`, root-scoped `VaultSync`
+   - Drive v3 API constrained to `drive.file`, root-scoped `VaultSync`; S3-compatible providers use path-style HTTPS, scoped `VaultSync/` prefix, unique immutable object keys with logical UUID names and `op_id` metadata, `.vaultsync-folder` markers for folders, and snapshot-diff change tokens
      discovery, and 1 MiB resumable chunked uploads.
 4. Phase 4 sync engine:
    - `sync/matrix.rs`: 9-row local-vs-remote decision matrix and mass-delete

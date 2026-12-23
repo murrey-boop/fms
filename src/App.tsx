@@ -19,6 +19,9 @@ import type {
   RestoreMode,
   RestoreReport,
   RetentionPolicy,
+  S3Config,
+  StorageProvider,
+  StorageSettings,
   SyncStatus,
   SyncSummaryEvent,
   VerificationReport,
@@ -122,7 +125,9 @@ function App() {
   const [authState, setAuthState] = useState<AuthState>("signed_out");
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [driveMessage, setDriveMessage] = useState<string | null>(null);
+  const [storageSettings, setStorageSettings] = useState<StorageSettings | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [storageMessage, setStorageMessage] = useState<string | null>(null);
 
   const [setupComplete, setSetupComplete] = useState(readSetupComplete);
   const [setupBackupDone, setSetupBackupDone] = useState(false);
@@ -171,6 +176,9 @@ function App() {
       invoke<RetentionPolicy>("get_retention_policy")
         .then(setPolicy)
         .catch(() => {}),
+      invoke<StorageSettings>("get_storage_settings")
+        .then(setStorageSettings)
+        .catch((error: unknown) => errors.push(`Storage settings: ${String(error)}`)),
       invoke<AuthState>("get_auth_state")
         .then(setAuthState)
         .catch((error: unknown) => setAuthError(String(error))),
@@ -314,7 +322,7 @@ function App() {
   }, [vaultUnlocked]);
 
   // In-app 8-hour auto-sync. Runs only while the app is open, the vault is
-  // unlocked, Drive is authorized, and a local folder is configured. Also
+  // unlocked, the active storage provider is authorized, and a local folder is configured. Also
   // fires once after unlock so returning to the app catches up immediately.
   useEffect(() => {
     if (
@@ -607,7 +615,9 @@ function App() {
       setVaultUnlocked(false);
       setAuthState("signed_out");
       setPage("overview");
-      setVaultMessage("Kiosk lock complete: vault locked, cached keys and tokens removed.");
+      setVaultMessage(
+        "Kiosk lock complete: vault locked, cached keys and storage credentials removed."
+      );
       await loadInitialState();
     } catch (error) {
       setBackendError(String(error));
@@ -753,7 +763,7 @@ function App() {
             (report.copied > 0
               ? authState === "authorized"
                 ? " Sync started to encrypt and upload the imported files."
-                : " Connect Google Drive, then run Sync now to upload the imported files."
+                : " Connect your storage provider, then run Sync now to upload the imported files."
               : "")
         );
       }
@@ -851,7 +861,7 @@ function App() {
   async function signIn() {
     setAuthBusy(true);
     setAuthError(null);
-    setDriveMessage(null);
+    setStorageMessage(null);
     setAuthState("refreshing");
     try {
       await invoke("sign_in");
@@ -862,6 +872,54 @@ function App() {
       setAuthError(String(error));
     } finally {
       setAuthBusy(false);
+    }
+  }
+
+  async function selectStorageProvider(provider: StorageProvider): Promise<boolean> {
+    setStorageBusy(true);
+    setAuthError(null);
+    setStorageMessage(null);
+    try {
+      const next = await invoke<StorageSettings>("set_storage_provider", { provider });
+      setStorageSettings(next);
+      setStorageMessage(
+        `${next.provider_label} is now the active storage provider. Local sync state was reset so files re-upload to it.`
+      );
+      await loadInitialState();
+      return true;
+    } catch (error) {
+      setAuthError(String(error));
+      return false;
+    } finally {
+      setStorageBusy(false);
+    }
+  }
+
+  async function saveS3Config(
+    config: S3Config,
+    accessKeyId: string | null,
+    secretAccessKey: string | null
+  ): Promise<boolean> {
+    setStorageBusy(true);
+    setAuthError(null);
+    setStorageMessage(null);
+    try {
+      const next = await invoke<StorageSettings>("save_s3_config", {
+        config,
+        accessKeyId,
+        secretAccessKey,
+      });
+      setStorageSettings(next);
+      setStorageMessage(
+        `${next.provider_label} connection verified and saved. It is now the active storage provider.`
+      );
+      await loadInitialState();
+      return true;
+    } catch (error) {
+      setAuthError(String(error));
+      return false;
+    } finally {
+      setStorageBusy(false);
     }
   }
 
@@ -903,10 +961,14 @@ function App() {
     }
     setAuthBusy(true);
     setAuthError(null);
-    setDriveMessage(null);
+    setStorageMessage(null);
     try {
       await invoke("sign_out");
       setAuthState("signed_out");
+      const settings = await invoke<StorageSettings>("get_storage_settings").catch(
+        () => null
+      );
+      if (settings) setStorageSettings(settings);
     } catch (error) {
       setAuthError(String(error));
     } finally {
@@ -917,10 +979,11 @@ function App() {
   async function createDriveFolder() {
     setAuthBusy(true);
     setAuthError(null);
-    setDriveMessage(null);
+    setStorageMessage(null);
     try {
       const folder = await invoke<{ name: string }>("create_drive_vault_folder");
-      setDriveMessage(`${folder.name} folder ready in Google Drive.`);
+      const label = storageSettings?.provider_label ?? "your storage provider";
+      setStorageMessage(`${folder.name} folder ready in ${label}.`);
     } catch (error) {
       setAuthError(String(error));
     } finally {
@@ -950,13 +1013,17 @@ function App() {
         onRestoreMode={setRestoreMode}
         onRestoreSubmit={(event) => void handleRestoreVault(event)}
         onRetryDbOpen={() => void retryDbOpen()}
+        onSaveS3Config={saveS3Config}
         onSignIn={() => void signIn()}
         onToggleRestore={() => setRestoreOpen((value) => !value)}
+        provider={storageSettings?.provider ?? "google_drive"}
         restoreBusy={restoreBusy}
         restoreCredKind={restoreCredKind}
         restoreCredential={restoreCredential}
         restoreMode={restoreMode}
         restoreOpen={restoreOpen}
+        storageBusy={storageBusy}
+        storageSettings={storageSettings}
       />
     );
   } else if (vaultExists === null) {
@@ -987,9 +1054,13 @@ function App() {
         onRestoreCredential={setRestoreCredential}
         onRestoreMode={setRestoreMode}
         onRestoreSubmit={(event) => void handleRestoreVault(event)}
+        onSaveS3Config={saveS3Config}
         onSignIn={() => void signIn()}
         onToggleRestore={() => setRestoreOpen((value) => !value)}
         onUnlock={(event) => void handleUnlockVault(event)}
+        provider={storageSettings?.provider ?? "google_drive"}
+        storageBusy={storageBusy}
+        storageSettings={storageSettings}
         onUnlockPassphrase={setUnlockPassphrase}
         restoreBusy={restoreBusy}
         restoreCredKind={restoreCredKind}
@@ -1019,11 +1090,16 @@ function App() {
         onComplete={handleCompleteSetup}
         onCreateBackup={() => void handleCreateBackup()}
         onSaveRetention={() => void handleSaveRetention()}
+        onSaveS3Config={saveS3Config}
+        onSelectProvider={selectStorageProvider}
         onSignIn={() => void signIn()}
         onVerifyAudit={() => void handleVerifyAudit()}
         policy={policy}
         retentionMessage={settingsMessage}
         retentionSaved={setupRetentionSaved}
+        storageBusy={storageBusy}
+        storageMessage={storageMessage}
+        storageSettings={storageSettings}
       />
     );
   } else {
@@ -1035,6 +1111,7 @@ function App() {
         onNavigate={setPage}
         page={page}
         pendingChanges={status?.pending_changes ?? null}
+        providerLabel={storageSettings?.provider_label ?? "Storage"}
         trashCount={trash.length}
       >
         {page === "overview" && (
@@ -1053,12 +1130,15 @@ function App() {
             onClearSecondary={() => setSecondaryBackupDir("")}
             onCreateBackup={() => void handleCreateBackup()}
             onOpenActivity={() => setPage("activity")}
+            onOpenSettings={() => setPage("settings")}
             onRestoreCredKind={setRestoreCredKind}
             onRestoreCredential={setRestoreCredential}
             onRestoreMode={setRestoreMode}
             onRestoreSubmit={(event) => void handleRestoreVault(event)}
             onSignIn={() => void signIn()}
             onSyncNow={(allowMassDelete) => void handleSyncNow(allowMassDelete ?? false)}
+            providerLabel={storageSettings?.provider_label ?? "Storage"}
+            storageProvider={storageSettings?.provider ?? "google_drive"}
             onToggleRestore={() => setRestoreOpen((value) => !value)}
             onVerifyVault={() => void handleVerifyVault()}
             restoreBusy={restoreBusy}
@@ -1113,7 +1193,6 @@ function App() {
             authError={authError}
             authState={authState}
             currentPassphrase={currentPassphrase}
-            driveMessage={driveMessage}
             files={files}
             holdPrefix={holdPrefix}
             kioskMode={kioskMode}
@@ -1134,12 +1213,17 @@ function App() {
             onNewPassphraseConfirm={setNewPassphraseConfirm}
             onPolicyChange={setPolicy}
             onSaveRetention={(event) => void handleSaveRetention(event)}
+            onSaveS3Config={saveS3Config}
+            onSelectProvider={selectStorageProvider}
             onSignIn={() => void signIn()}
             onSignOut={() => void signOut()}
             onToggleAutostart={(enabled) => void toggleAutostart(enabled)}
             policy={policy}
             settingsMessage={settingsMessage}
             startWithWindows={startWithWindows}
+            storageBusy={storageBusy}
+            storageMessage={storageMessage}
+            storageSettings={storageSettings}
             vaultBusy={vaultBusy}
             vaultUnlocked={vaultUnlocked}
           />

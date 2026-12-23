@@ -55,20 +55,23 @@ the same check.
 The Windows MSI/NSIS artifact produced by CI is unsigned until an Authenticode
 certificate is configured. Sign before distribution.
 
-## S3-compatible storage is planned, not implemented
+## Live S3-compatible acceptance testing is manual
 
-Google Drive is the active default provider. The Settings page shows
-S3-compatible storage (Cloudflare R2, Backblaze B2, AWS S3, Wasabi) as the
-planned second provider; provider selection, credential UX, and S3 API support
-are not implemented in this build. Cloudinary is intentionally not part of the
-design.
+S3-compatible storage (Cloudflare R2, Backblaze B2, AWS S3, Wasabi) is
+implemented behind the same `DriveApi` contract as Google Drive. Unit tests
+cover configuration normalization, endpoints, credential chunking, synthetic
+IDs/path validation, folder markers, key encoding, and snapshot-diff change
+tokens, but live bucket checks require real provider credentials and an
+internet connection. Use `docs/LIVE_TEST_CHECKLIST.md` with a disposable bucket
+to verify save/test connection, upload, download, change replay, trash, backup,
+and restore on Windows. Cloudinary is intentionally not part of the design.
 
 ## In-app auto-sync only runs while the app is open and unlocked
 
 The approved sync model is an in-app 8-hour timer while Vault Sync is open in
-the tray/window, the vault is unlocked, Drive is authorized, and a local folder
-is configured. Quitting the app, locking the vault, or revoking Drive pauses or
-stops automatic sync until the next unlock/manual sync; no Windows Task
+the tray/window, the vault is unlocked, the active storage provider is authorized, and a local
+folder is configured. Quitting the app, locking the vault, or revoking access
+pauses or stops automatic sync until the next unlock/manual sync; no Windows Task
 Scheduler job or headless service is installed.
 
 ## Setup wizard completion is per-device
