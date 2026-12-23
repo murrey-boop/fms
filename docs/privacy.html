@@ -6,10 +6,11 @@
   <title>Privacy Policy — Vault Sync</title>
   <style>
     :root { color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body { max-width: 760px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; }
+    body { max-width: 780px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.65; }
     header { border-bottom: 1px solid #cbd5e1; padding-bottom: 1rem; margin-bottom: 2rem; }
     nav a { margin-right: 1rem; color: #1d4ed8; text-decoration: none; }
     nav a:hover { text-decoration: underline; }
+    h2 { margin-top: 1.75rem; }
     footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #cbd5e1; font-size: 0.875rem; color: #64748b; }
   </style>
 </head>
@@ -25,41 +26,77 @@
   </header>
 
   <main>
-    <h2>1. Who We Are</h2>
+    <h2>1. Overview &amp; Controller Information</h2>
     <p>
-      <strong>Vault Sync</strong> is an offline-first desktop file manager that encrypts local files on
-      your computer and synchronizes encrypted backups to your own Google Drive account.
-      Contact: <a href="mailto:murrithimaina@gmail.com">murrithimaina@gmail.com</a>.
+      This Privacy Policy describes how <strong>Vault Sync</strong> ("the Application") handles data
+      when you use the Vault Sync desktop application to encrypt and synchronize local files with your
+      own Google Drive account or S3-compatible storage.
+    </p>
+    <p>
+      <strong>Developer Contact:</strong>
+      <a href="mailto:murrithimaina@gmail.com">murrithimaina@gmail.com</a>
     </p>
 
-    <h2>2. Google User Data Accessed</h2>
-    <p>
-      Vault Sync requests only the Google OAuth scope
-      <code>https://www.googleapis.com/auth/drive.file</code>. This allows the desktop application to:
-    </p>
+    <h2>2. Data Accessed &amp; Processed</h2>
+    <p>Vault Sync operates without vendor-hosted servers. The Application processes only the data required for local encryption and synchronization to storage you control:</p>
     <ul>
-      <li>Create and locate the <code>VaultSync</code> folder in your Google Drive.</li>
-      <li>Upload, download, list changes for, and trash only the encrypted files and encrypted backup metadata created by Vault Sync.</li>
+      <li>
+        <strong>Google Drive data (<code>https://www.googleapis.com/auth/drive.file</code>):</strong>
+        Vault Sync requests only the <code>drive.file</code> OAuth 2.0 scope. This grants access solely to
+        the <code>VaultSync</code> folder and the encrypted files, encrypted manifest segments, encrypted
+        database snapshots, and encrypted audit segments created by Vault Sync itself. Vault Sync cannot
+        view or access any other files in your Google Drive.
+      </li>
+      <li>
+        <strong>Authentication tokens:</strong> Google OAuth 2.0 access and refresh tokens (or user-supplied
+        S3-compatible credentials) are stored locally in your operating system's credential manager
+        (Windows Credential Manager / OS keyring) and are never transmitted to the developer.
+      </li>
+      <li>
+        <strong>Local file metadata &amp; integrity hashes:</strong> Vault Sync computes BLAKE3 hashes,
+        file sizes, timestamps, and relative paths locally inside your SQLCipher-encrypted database to
+        detect changes, resolve conflicts, and verify backups.
+      </li>
+      <li>
+        <strong>No telemetry or analytics:</strong> Vault Sync does not collect usage telemetry, crash
+        analytics, advertising identifiers, or behavioral profiles.
+      </li>
     </ul>
-    <p>Vault Sync does not access, read, or list any other files in your Google Drive.</p>
 
-    <h2>3. How Data Is Stored &amp; Protected</h2>
+    <h2>3. How We Use Your Data</h2>
+    <p>All data accessed through Google APIs or stored locally is used exclusively for user-facing backup and synchronization features:</p>
     <ul>
-      <li><strong>Client-side encryption:</strong> All file contents, file names, and backup manifests are encrypted locally with XChaCha20-Poly1305 before leaving your device.</li>
-      <li><strong>Local credential storage:</strong> OAuth tokens and database keys are stored in your operating system's credential manager and never sent to any vendor server.</li>
-      <li><strong>No vendor access or telemetry:</strong> Vault Sync operates with no vendor backend, no analytics, and no third-party data sharing.</li>
+      <li>Encrypting local files, file names, and backup manifests on your computer prior to upload.</li>
+      <li>Uploading, downloading, and restoring your encrypted files between your computer and your <code>VaultSync</code> folder in Google Drive (or your configured S3 bucket).</li>
+      <li>Detecting sync conflicts, maintaining soft-delete trash and version history, and verifying backup integrity.</li>
+      <li>Generating local tamper-evident audit logs for your own accountability records.</li>
     </ul>
 
-    <h2>4. Data Retention &amp; Deletion</h2>
-    <p>
-      You remain in full control of your data. You can revoke Vault Sync's Google Drive access at any
-      time from your Google Account permissions page, sign out within the app, or delete the
-      <code>VaultSync</code> folder in Google Drive.
-    </p>
+    <h2>4. Data Storage, Security &amp; Encryption</h2>
+    <ul>
+      <li><strong>Zero-knowledge client-side encryption:</strong> File contents and file metadata are encrypted locally using XChaCha20-Poly1305 STREAM before upload. Cloud objects use random UUID filenames so plaintext file names and contents are never exposed to Google or the vendor.</li>
+      <li><strong>Key protection:</strong> Your vault master key is protected by an Argon2id passphrase envelope and a separate recovery-key envelope. Local database state is encrypted with SQLCipher.</li>
+      <li><strong>Minimal local credential storage:</strong> OAuth tokens and database encryption keys are stored solely in your device's OS credential store and zeroized in memory after use.</li>
+    </ul>
 
-    <h2>5. Limited Use Disclosure</h2>
+    <h2>5. Data Sharing, Third-Party Disclosure &amp; AI Policy</h2>
+    <ul>
+      <li><strong>No sale or third-party sharing:</strong> Vault Sync does not sell, rent, trade, or transfer your data or Google user data to any third parties, advertisers, or data brokers.</li>
+      <li><strong>Storage provider transmission:</strong> Encrypted ciphertext blobs are transmitted directly from your computer over HTTPS/TLS to your chosen storage provider (Google Drive API or your configured S3 endpoint).</li>
+      <li><strong>No AI training or generative media:</strong> Vault Sync does not use Google user data or local files to train AI/ML models, and the Application does not include generative AI capabilities.</li>
+    </ul>
+
+    <h2>6. Data Retention, User Rights &amp; Deletion</h2>
+    <ul>
+      <li><strong>Full user control:</strong> You control retention periods, trash purging, and legal-hold rules directly inside Vault Sync.</li>
+      <li><strong>Revoking Google access:</strong> You may sign out inside Vault Sync or revoke access at any time from your <a href="https://myaccount.google.com/permissions">Google Account Permissions</a> page.</li>
+      <li><strong>Deleting stored backups:</strong> You may permanently delete files through Vault Sync or delete the <code>VaultSync</code> folder directly in your Google Drive.</li>
+    </ul>
+
+    <h2>7. Google API Services User Data Policy (Limited Use)</h2>
     <p>
-      Vault Sync's use of information received from Google APIs adheres to the
+      Vault Sync's use and transfer to any other app of information received from Google APIs will adhere
+      to the
       <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
       including the Limited Use requirements.
     </p>

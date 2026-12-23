@@ -7,11 +7,12 @@
   <title>Vault Sync — Offline-First Encrypted File Manager</title>
   <style>
     :root { color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body { max-width: 760px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; }
+    body { max-width: 780px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.65; }
     header { border-bottom: 1px solid #cbd5e1; padding-bottom: 1rem; margin-bottom: 2rem; }
     nav a { margin-right: 1rem; color: #1d4ed8; text-decoration: none; }
     nav a:hover { text-decoration: underline; }
     h1 { margin-bottom: 0.25rem; }
+    h2 { margin-top: 1.75rem; }
     .subtitle { color: #64748b; margin-top: 0; }
     footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #cbd5e1; font-size: 0.875rem; color: #64748b; }
   </style>
@@ -19,7 +20,7 @@
 <body>
   <header>
     <h1>Vault Sync</h1>
-    <p class="subtitle">Offline-first, client-side encrypted Windows file manager</p>
+    <p class="subtitle">Offline-first, client-side encrypted Windows desktop file manager</p>
     <nav>
       <a href="./index.html">Home</a>
       <a href="./privacy.html">Privacy Policy</a>
@@ -28,24 +29,52 @@
   </header>
 
   <main>
-    <h2>Overview</h2>
+    <h2>1. Application Purpose</h2>
     <p>
-      <strong>Vault Sync</strong> is a desktop application built with Tauri and Rust that keeps a local
-      folder on your Windows computer synchronized with your own Google Drive account or
-      S3-compatible bucket when an
-      internet connection is available.
+      <strong>Vault Sync</strong> is an offline-first desktop file manager and backup utility built with
+      Tauri and Rust for professionals and organizations (such as legal practices, accountants, clinics,
+      surveyors, and small offices) that need confidential client records stored locally on their
+      Windows computers and backed up safely to cloud storage they own.
+    </p>
+    <p>
+      Vault Sync requires no vendor cloud account or vendor server. Your files remain accessible offline
+      at all times and synchronize encrypted backups automatically or on demand when the computer is
+      connected to the internet.
     </p>
 
-    <h2>Key Principles</h2>
+    <h2>2. How Vault Sync Works</h2>
     <ul>
-      <li><strong>Offline-first:</strong> Your files live locally and remain fully accessible without internet access.</li>
-      <li><strong>Zero-knowledge encryption:</strong> Files and file names are encrypted on your computer using XChaCha20-Poly1305 before upload.</li>
-      <li><strong>Scoped storage access:</strong> Google Drive uses only the <code>https://www.googleapis.com/auth/drive.file</code> scope and the app's <code>VaultSync</code> folder. S3-compatible storage uses the bucket and key prefix you configure. In both cases the provider stores only encrypted files and backup metadata.</li>
-      <li><strong>No vendor servers:</strong> There are no vendor servers, telemetry, or analytics.</li>
+      <li><strong>Local-first workspace:</strong> Documents are kept in a designated local folder on your computer and indexed in a local SQLCipher-encrypted SQLite database.</li>
+      <li><strong>Client-side zero-knowledge encryption:</strong> Before any file leaves your device, its contents and file name metadata are encrypted locally using XChaCha20-Poly1305 with a per-file data encryption key wrapped under your vault master key.</li>
+      <li><strong>User-owned storage backends:</strong> You choose where encrypted backups are stored—either your own Google Drive account or an S3-compatible bucket you configure.</li>
+      <li><strong>Disaster recovery &amp; auditability:</strong> Vault Sync creates encrypted database snapshots, encrypted manifest segments, tamper-evident BLAKE3 hash-chained audit logs, soft-delete trash retention, and legal-hold protections.</li>
     </ul>
 
-    <h2>Contact</h2>
-    <p>Developer support: <a href="mailto:murrithimaina@gmail.com">murrithimaina@gmail.com</a></p>
+    <h2>3. Google Drive API Usage &amp; Scope</h2>
+    <p>
+      When you connect Google Drive, Vault Sync requests only the least-privilege OAuth scope
+      <code>https://www.googleapis.com/auth/drive.file</code>. Using this scope, Vault Sync can access
+      only the dedicated <code>VaultSync</code> folder and the encrypted <code>.vault</code> objects and
+      backup metadata that Vault Sync itself creates. Vault Sync never reads, lists, modifies, or
+      deletes any unrelated files in your Google Drive.
+    </p>
+
+    <h2>4. Google APIs Terms of Service &amp; Acceptable Use</h2>
+    <p>
+      Vault Sync is strictly a deterministic file-encryption, synchronization, and disaster-recovery tool.
+      It contains no generative artificial intelligence or image-generation capabilities, does not train
+      AI or machine-learning models on user data, and does not generate, process, or facilitate
+      AI-generated Non-Consensual Intimate Imagery (NCII) or any prohibited content. Its use of Google
+      APIs complies with the
+      <a href="https://developers.google.com/terms">Google APIs Terms of Service</a> and the
+      <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>.
+    </p>
+
+    <h2>5. Contact &amp; Support</h2>
+    <p>
+      Developer support and privacy inquiries:
+      <a href="mailto:murrithimaina@gmail.com">murrithimaina@gmail.com</a>
+    </p>
   </main>
 
   <footer>
