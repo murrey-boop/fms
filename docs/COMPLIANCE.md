@@ -19,6 +19,6 @@
 5. **Breach / incident timestamping**
    - Audit log timestamps provide an immutable timeline to support internal incident investigation and regulatory reporting windows (such as the 72-hour notification expectation).
 6. **Cross-border storage awareness**
-   - The UI displays a plain-language notice that encrypted ciphertext is stored in the user's own Google Drive account, which Google may host outside Kenya.
+   - The UI displays a plain-language notice that encrypted ciphertext is stored in the user's active provider account (Google Drive or a configured S3-compatible bucket), which the provider may host outside Kenya.
 7. **Shared-PC / access controls**
    - Passphrase-protected vault unlock (`unlock`/`lock`), OS Credential Manager key isolation (`keyring`), and a Kiosk/shared-PC mode toggle in Settings.

@@ -293,7 +293,7 @@ export function FilesPage({
                 Import a folder
               </button>
             }
-            description="Place files in your local sync folder, or use Import above. New files are encrypted locally before they are uploaded to Google Drive."
+            description="Place files in your local sync folder, or use Import above. New files are encrypted locally before they are uploaded to your active storage provider."
             icon="files"
             title="No files indexed yet"
           />
@@ -392,7 +392,7 @@ export function FilesPage({
       </Card>
 
       <p className="px-1 text-xs leading-relaxed text-muted-foreground">
-        File names and paths never reach Google Drive in plaintext. Drive stores only opaque
+        File names and paths never reach remote storage in plaintext. Your provider stores only opaque
         <span className="font-mono"> .vault </span>
         ciphertext objects.
       </p>

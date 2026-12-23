@@ -1,6 +1,9 @@
 import type { FormEvent } from "react";
 import type {
   AuthState,
+  S3Config,
+  StorageProvider,
+  StorageSettings,
   DbOpenStatus,
   RestoreCredKind,
   RestoreMode,
@@ -38,6 +41,7 @@ function AccessHeader({ note }: { note?: string }) {
     </header>
   );
 }
+import { S3ConfigForm } from "./S3ConfigForm";
 
 export function LoadingScreen() {
   return (
@@ -87,7 +91,7 @@ export function OnboardingScreen({
   return (
     <div className="app-canvas min-h-screen">
       <div className="mx-auto flex min-h-screen w-full max-w-6xl flex-col px-5 py-6 sm:px-8">
-        <AccessHeader note="Local-first · zero-knowledge Drive storage" />
+        <AccessHeader note="Local-first · zero-knowledge remote storage" />
 
         <main className="grid flex-1 items-center gap-10 py-10 lg:grid-cols-[minmax(0,1.08fr)_minmax(0,430px)] lg:gap-16">
           <section className="max-w-2xl">
@@ -102,8 +106,8 @@ export function OnboardingScreen({
             </h1>
             <p className="mt-5 max-w-xl text-[15px] leading-relaxed text-muted-foreground">
               Vault Sync encrypts files on this machine, then syncs only opaque ciphertext to
-              your own Google Drive. File names, contents, and keys stay unreadable to everyone
-              else.
+              your own Google Drive or S3-compatible bucket. File names, contents, and keys stay
+              unreadable to everyone else.
             </p>
 
             <div className="mt-8 grid gap-5 sm:grid-cols-3">
@@ -185,7 +189,7 @@ export function OnboardingScreen({
                   Save your recovery key.
                 </h2>
                 <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  This key is shown once and never stored in Google Drive. Keep it somewhere
+                  This key is shown once and never stored remotely. Keep it somewhere
                   safe, offline. Type it back below to finalize vault creation.
                 </p>
                 <pre className="mt-4 overflow-x-auto rounded-xl border border-primary/30 bg-primary/[0.08] p-3.5 font-mono text-sm leading-relaxed tracking-wide text-foreground select-all">
@@ -225,7 +229,7 @@ export function OnboardingScreen({
                   Create your vault.
                 </h2>
                 <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Choose a strong passphrase. The encrypted key file lives in Google Drive, so
+                  Choose a strong passphrase. The encrypted key file lives in your storage provider, so
                   a weak passphrase can be attacked offline.
                 </p>
                 <form className="mt-5 space-y-4" onSubmit={onCreateVault}>
@@ -324,6 +328,10 @@ export function LockScreen({
   authState,
   authBusy,
   authError,
+  provider,
+  storageSettings,
+  storageBusy,
+  onSaveS3Config,
   onSignIn,
   restoreOpen,
   onToggleRestore,
@@ -345,6 +353,14 @@ export function LockScreen({
   authState: AuthState;
   authBusy: boolean;
   authError: string | null;
+  provider: StorageProvider;
+  storageSettings: StorageSettings | null;
+  storageBusy: boolean;
+  onSaveS3Config: (
+    config: S3Config,
+    accessKeyId: string | null,
+    secretAccessKey: string | null
+  ) => Promise<boolean>;
   onSignIn: () => void;
   restoreOpen: boolean;
   onToggleRestore: () => void;
@@ -358,6 +374,7 @@ export function LockScreen({
   onRestoreSubmit: (event: FormEvent) => void;
 }) {
   const authorized = authState === "authorized";
+  const isGoogle = provider === "google_drive";
   return (
     <div className="app-canvas min-h-screen">
       <div className="mx-auto flex min-h-screen w-full max-w-6xl flex-col px-5 py-6 sm:px-8">
@@ -423,7 +440,7 @@ export function LockScreen({
                   <Icon name="restore" size={15} />
                   {restoreOpen
                     ? "Hide recovery options"
-                    : "Trouble unlocking? Restore from Drive"}
+                    : "Trouble unlocking? Restore from storage"}
                 </button>
 
                 {restoreOpen && (
@@ -443,18 +460,29 @@ export function LockScreen({
                     ) : (
                       <>
                         <p className="text-xs leading-relaxed text-muted-foreground">
-                          Recovery reads your encrypted backups from Google Drive. Connect the
-                          account that holds your VaultSync folder first.
+                          Recovery reads your encrypted backups from your active storage
+                          provider. Connect it first.
                         </p>
-                        <button
-                          className={btn.primary}
-                          disabled={authBusy}
-                          onClick={onSignIn}
-                          type="button"
-                        >
-                          <Icon name="cloud" size={16} />
-                          {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
-                        </button>
+                        {isGoogle ? (
+                          <button
+                            className={btn.primary}
+                            disabled={authBusy}
+                            onClick={onSignIn}
+                            type="button"
+                          >
+                            <Icon name="cloud" size={16} />
+                            {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
+                          </button>
+                        ) : (
+                          <S3ConfigForm
+                            busy={authBusy || storageBusy}
+                            hasStoredCredentials={
+                              storageSettings?.s3_has_credentials ?? false
+                            }
+                            initialConfig={storageSettings?.s3 ?? null}
+                            onSave={onSaveS3Config}
+                          />
+                        )}
                         {authError && (
                           <p className="text-xs text-destructive">{authError}</p>
                         )}
@@ -485,6 +513,10 @@ export function RecoveryScreen({
   authState,
   authBusy,
   authError,
+  provider,
+  storageSettings,
+  storageBusy,
+  onSaveS3Config,
   onSignIn,
   restoreOpen,
   onToggleRestore,
@@ -506,6 +538,14 @@ export function RecoveryScreen({
   authState: AuthState;
   authBusy: boolean;
   authError: string | null;
+  provider: StorageProvider;
+  storageSettings: StorageSettings | null;
+  storageBusy: boolean;
+  onSaveS3Config: (
+    config: S3Config,
+    accessKeyId: string | null,
+    secretAccessKey: string | null
+  ) => Promise<boolean>;
   onSignIn: () => void;
   restoreOpen: boolean;
   onToggleRestore: () => void;
@@ -519,6 +559,7 @@ export function RecoveryScreen({
   onRestoreSubmit: (event: FormEvent) => void;
 }) {
   const authorized = authState === "authorized";
+  const isGoogle = provider === "google_drive";
   const stateLabel = dbOpenStatus.state.replace(/_/g, " ");
   const storageUnavailable = dbOpenStatus.state === "secure_storage_unavailable";
 
@@ -553,7 +594,7 @@ export function RecoveryScreen({
               </Callout>
 
               <p className="text-sm leading-relaxed text-muted-foreground">
-                You can retry the database open, restore your vault from Google Drive, or
+                You can retry the database open, restore your vault from your storage provider, or
                 explicitly move the damaged database aside and create a fresh local index. The
                 old database is preserved under a timestamped backup name.
               </p>
@@ -583,7 +624,7 @@ export function RecoveryScreen({
                   type="button"
                 >
                   <Icon name="restore" size={15} />
-                  {restoreOpen ? "Hide restore" : "Restore from Drive"}
+                  {restoreOpen ? "Hide restore" : "Restore from storage"}
                 </button>
                 {!confirmDbReset && (
                   <button
@@ -629,7 +670,7 @@ export function RecoveryScreen({
                 <div className="animate-rise space-y-3 rounded-xl border border-border bg-muted/35 p-4">
                   <div>
                     <p className="text-sm font-semibold text-foreground">
-                      Restore vault from Google Drive
+                      Restore vault from storage
                     </p>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       Reads the newest valid encrypted snapshot or manifest backup.
@@ -649,18 +690,27 @@ export function RecoveryScreen({
                   ) : (
                     <>
                       <p className="text-xs leading-relaxed text-muted-foreground">
-                        Connect the Google account that holds your VaultSync folder to read the
-                        encrypted backup.
+                        Connect the storage provider that holds your VaultSync folder to read
+                        the encrypted backup.
                       </p>
-                      <button
-                        className={btn.primary}
-                        disabled={authBusy}
-                        onClick={onSignIn}
-                        type="button"
-                      >
-                        <Icon name="cloud" size={16} />
-                        {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
-                      </button>
+                      {isGoogle ? (
+                        <button
+                          className={btn.primary}
+                          disabled={authBusy}
+                          onClick={onSignIn}
+                          type="button"
+                        >
+                          <Icon name="cloud" size={16} />
+                          {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
+                        </button>
+                      ) : (
+                        <S3ConfigForm
+                          busy={authBusy || storageBusy}
+                          hasStoredCredentials={storageSettings?.s3_has_credentials ?? false}
+                          initialConfig={storageSettings?.s3 ?? null}
+                          onSave={onSaveS3Config}
+                        />
+                      )}
                       {authError && <p className="text-xs text-destructive">{authError}</p>}
                     </>
                   )}

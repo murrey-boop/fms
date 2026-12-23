@@ -94,7 +94,7 @@ export function TrashPage({
             onClick={() => setConfirmTarget({ kind: "expired", count: expiredCount })}
             title={
               !authorized
-                ? "Connect Google Drive to purge remote objects"
+                ? "Connect storage to purge remote objects"
                 : expiredCount === 0
                   ? "No expired items are eligible for purge"
                   : undefined
@@ -144,7 +144,7 @@ export function TrashPage({
         <Callout icon="cloudOff" tone="warning">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p>
-              Restoring works locally. Permanent purge needs Google Drive connected so remote
+              Restoring works locally. Permanent purge needs your storage provider connected so remote
               ciphertext can be trashed too.
             </p>
             <button className={btn.secondary} onClick={onOpenSettings} type="button">
@@ -257,7 +257,7 @@ export function TrashPage({
                         file.legal_hold
                           ? "Clear the legal hold before purging"
                           : !authorized
-                            ? "Connect Google Drive to purge"
+                            ? "Connect storage to purge"
                             : undefined
                       }
                       type="button"
@@ -275,7 +275,7 @@ export function TrashPage({
 
       <p className="px-1 text-xs leading-relaxed text-muted-foreground">
         Restoring an item returns it to the active file list and queues it for the next sync.
-        Permanent deletion trashes the Drive ciphertext and stored version objects.
+        Permanent deletion trashes the remote ciphertext and stored version objects.
       </p>
 
       <Modal
@@ -320,7 +320,7 @@ export function TrashPage({
               not under legal hold.
             </p>
             <p>
-              Their Drive ciphertext and version records will be trashed. This cannot be undone
+              Their remote ciphertext and version records will be trashed. This cannot be undone
               from Vault Sync.
             </p>
           </div>
@@ -332,7 +332,7 @@ export function TrashPage({
             <p>
               {confirmFile?.legal_hold
                 ? "This item is under legal hold and cannot be purged."
-                : "The active Drive ciphertext and all retained versions will be trashed. This cannot be undone from Vault Sync."}
+                : "The active remote ciphertext and all retained versions will be trashed. This cannot be undone from Vault Sync."}
             </p>
           </div>
         )}
