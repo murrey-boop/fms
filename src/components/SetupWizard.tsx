@@ -1,5 +1,15 @@
-import { useState, type ReactNode } from "react";
-import type { AuditVerification, AuthState, DiskEncryptionReport, RetentionPolicy } from "../types";
+import { useEffect, useState, type ReactNode } from "react";
+import type {
+  AuditVerification,
+  AuthState,
+  DiskEncryptionReport,
+  RetentionPolicy,
+  S3Config,
+  StorageProvider,
+  StorageSettings,
+} from "../types";
+import { providerLabel } from "../lib/format";
+import { S3ConfigForm } from "./S3ConfigForm";
 import { BrandMark, Icon } from "./Icon";
 import {
   Badge,
@@ -85,6 +95,11 @@ export function SetupWizard({
   authState,
   authBusy,
   authError,
+  storageSettings,
+  storageBusy,
+  storageMessage,
+  onSelectProvider,
+  onSaveS3Config,
   localDir,
   diskEncryption,
   backupDone,
@@ -105,6 +120,15 @@ export function SetupWizard({
   authState: AuthState;
   authBusy: boolean;
   authError: string | null;
+  storageSettings: StorageSettings | null;
+  storageBusy: boolean;
+  storageMessage: string | null;
+  onSelectProvider: (provider: StorageProvider) => Promise<boolean>;
+  onSaveS3Config: (
+    config: S3Config,
+    accessKeyId: string | null,
+    secretAccessKey: string | null
+  ) => Promise<boolean>;
   localDir: string;
   diskEncryption: DiskEncryptionReport | null;
   backupDone: boolean;
@@ -123,7 +147,20 @@ export function SetupWizard({
   onComplete: () => void;
 }) {
   const [diskRiskAck, setDiskRiskAck] = useState(readDiskRiskAck);
+  const activeProvider = storageSettings?.provider ?? "google_drive";
+  const activeProviderLabel =
+    storageSettings?.provider_label ?? providerLabel(activeProvider);
+  const [providerChoice, setProviderChoice] =
+    useState<StorageProvider>(activeProvider);
   const authorized = authState === "authorized";
+  const providerBusy = authBusy || storageBusy;
+  const choiceGoogle = providerChoice === "google_drive";
+
+  useEffect(() => {
+    if (storageSettings?.provider) {
+      setProviderChoice(storageSettings.provider);
+    }
+  }, [storageSettings?.provider]);
   const folderChosen = localDir.trim().length > 0;
   const diskProtected = diskEncryption?.status === "protected";
   const diskReviewed = diskProtected || diskRiskAck;
@@ -179,7 +216,7 @@ export function SetupWizard({
             <span className="text-primary">before it goes to work.</span>
           </h1>
           <p className="mt-4 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-            This device needs a connected Drive vault, a local workspace, reviewed disk
+            This device needs a connected storage provider, a local workspace, reviewed disk
             protection, a first backup snapshot, saved retention rules, and a verified audit
             chain. You cannot skip setup; each step below runs the real operation.
           </p>
@@ -194,24 +231,99 @@ export function SetupWizard({
           <div className="mt-6 space-y-3">
             <WizardStep
               complete={authorized}
-              description="Vault Sync uses OAuth 2.0 PKCE with the drive.file scope. Only objects this app creates are accessible."
+              description="Connect Google Drive or an S3-compatible bucket. Vault Sync encrypts locally and syncs only opaque ciphertext."
               index={1}
-              title="Connect Google Drive (default provider)"
+              title="Connect storage provider"
             >
-              {authorized ? (
-                <p className="text-xs text-muted-foreground">
-                  Connected. Google Drive is the active default storage provider.
-                </p>
-              ) : (
+              <div className="flex flex-wrap gap-2">
                 <button
-                  className={btn.primary}
-                  disabled={authBusy}
-                  onClick={onSignIn}
+                  className={cx(
+                    btn.secondaryCompact,
+                    choiceGoogle && "border-primary/60 text-primary"
+                  )}
+                  disabled={providerBusy}
+                  onClick={() => setProviderChoice("google_drive")}
                   type="button"
                 >
-                  <Icon name="cloud" size={16} />
-                  {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
+                  <Icon name="cloud" size={14} />
+                  Google Drive
                 </button>
+                <button
+                  className={cx(
+                    !choiceGoogle && "border-primary/60 text-primary",
+                    btn.secondaryCompact
+                  )}
+                  disabled={providerBusy}
+                  onClick={() =>
+                    setProviderChoice(
+                      activeProvider !== "google_drive"
+                        ? activeProvider
+                        : "cloudflare_r2"
+                    )
+                  }
+                  type="button"
+                >
+                  <Icon name="cloud" size={14} />
+                  S3-compatible storage
+                </button>
+              </div>
+
+              {choiceGoogle ? (
+                activeProvider === "google_drive" ? (
+                  authorized ? (
+                    <p className="text-xs text-muted-foreground">
+                      Connected. Google Drive is the active storage provider.
+                    </p>
+                  ) : (
+                    <button
+                      className={btn.primary}
+                      disabled={providerBusy}
+                      onClick={onSignIn}
+                      type="button"
+                    >
+                      <Icon name="cloud" size={16} />
+                      {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
+                    </button>
+                  )
+                ) : (
+                  <div className="space-y-2.5 rounded-xl border border-border bg-background/50 p-3">
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {activeProviderLabel} is currently active. Switching to Google Drive
+                      clears local sync state and resets remote mappings so files re-upload to
+                      Google Drive.
+                    </p>
+                    <button
+                      className={btn.secondary}
+                      disabled={providerBusy}
+                      onClick={() => void onSelectProvider("google_drive")}
+                      type="button"
+                    >
+                      <Icon name="cloud" size={15} />
+                      Use Google Drive
+                    </button>
+                  </div>
+                )
+              ) : (
+                <div className="space-y-3">
+                  {activeProvider !== "google_drive" &&
+                    authorized && (
+                      <p className="text-xs text-muted-foreground">
+                        Connected. {activeProviderLabel} is the active storage provider.
+                      </p>
+                    )}
+                  <S3ConfigForm
+                    busy={providerBusy}
+                    hasStoredCredentials={storageSettings?.s3_has_credentials ?? false}
+                    initialConfig={storageSettings?.s3 ?? null}
+                    onSave={onSaveS3Config}
+                  />
+                </div>
+              )}
+
+              {storageMessage && (
+                <Callout icon="checkCircle" tone="success">
+                  {storageMessage}
+                </Callout>
               )}
               {authError && (
                 <Callout icon="alert" tone="danger">
@@ -285,7 +397,7 @@ export function SetupWizard({
 
             <WizardStep
               complete={backupDone}
-              description="Create the first encrypted snapshot in Drive so the database, manifest, retention policy, and audit trail can be restored."
+              description="Create the first encrypted snapshot in your active storage provider so the database, manifest, retention policy, and audit trail can be restored."
               index={4}
               title="Create the first backup snapshot"
             >
@@ -330,7 +442,8 @@ export function SetupWizard({
               )}
               {!authorized && (
                 <p className="text-[11px] text-muted-foreground">
-                  Connect Drive first; retention changes are recorded in the synced audit trail.
+                  Connect a storage provider first; retention changes are recorded in the synced
+                  audit trail.
                 </p>
               )}
               {retentionMessage && (

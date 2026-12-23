@@ -1,3 +1,4 @@
+use crate::storage::{self, S3Config, S3CredentialStore, S3Credentials, StorageClient, StorageProvider, StorageSettings};
 use crate::{audit, auth, crypto, db, disk, drive, import, retention, sync, vault};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,15 @@ pub struct FileRow {
 #[serde(rename_all = "snake_case")]
 pub struct CreateVaultResponse {
     pub recovery_key_display: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct StorageSettingsView {
+    pub provider: StorageProvider,
+    pub provider_label: String,
+    pub s3: Option<S3Config>,
+    pub s3_has_credentials: bool,
 }
 
 #[tauri::command]
@@ -365,19 +375,7 @@ pub async fn sync_now(
         crypto::derive_subkey(mk, b"file-wrap").map_err(|error| error.to_string())?
     };
 
-    let oauth = auth::GoogleOAuthClient::from_environment().map_err(|error| error.to_string())?;
-    let access_token = match oauth.access_token(&auth::CredentialManagerTokenStore).await {
-        Ok(token) => token,
-        Err(error) => {
-            if auth_runtime.state().ok() == Some(auth::AuthState::Authorized) {
-                let _ = auth_runtime.transition(auth::AuthState::AuthRequired);
-            }
-            let _ = app.emit("auth-required", error.to_string());
-            return Err(error.to_string());
-        }
-    };
-
-    let drive_client = drive::GoogleDriveClient::new(access_token);
+    let drive_client = get_storage_client(&app, &auth_runtime).await?;
     let layout = vault::ensure_drive_layout(&drive_client)
         .await
         .map_err(|error| error.to_string())?;
@@ -517,8 +515,7 @@ pub async fn create_backup_now(
             .ok_or_else(|| "Vault is locked. Unlock it before backing up.".to_string())?
     };
 
-    let access_token = get_drive_access_token(&app, &auth_runtime).await?;
-    let drive_client = drive::GoogleDriveClient::new(access_token);
+    let drive_client = get_storage_client(&app, &auth_runtime).await?;
     let backups_dir = app
         .path()
         .app_local_data_dir()
@@ -561,8 +558,7 @@ pub async fn verify_vault(
             .clone()
             .ok_or_else(|| "Vault is locked. Unlock it before verifying.".to_string())?
     };
-    let access_token = get_drive_access_token(&app, &auth_runtime).await?;
-    let drive_client = drive::GoogleDriveClient::new(access_token);
+    let drive_client = get_storage_client(&app, &auth_runtime).await?;
     vault::verify_vault(&db_runtime, &drive_client, &mk, 10)
         .await
         .map_err(|error| error.to_string())
@@ -591,8 +587,7 @@ pub async fn restore_vault(
         return Err("Local restore folder path cannot be empty.".to_string());
     }
 
-    let access_token = get_drive_access_token(&app, &auth_runtime).await?;
-    let drive_client = drive::GoogleDriveClient::new(access_token);
+    let drive_client = get_storage_client(&app, &auth_runtime).await?;
     let db_path = db_path(&app)?;
     let keys_path = vault_keys_path(&app)?;
     db::DbKeyStore::self_test(&db::CredentialManagerDbKeyStore)
@@ -726,8 +721,7 @@ pub async fn purge(
 ) -> Result<usize, String> {
     ensure_db_open(&app, &db_runtime)?;
     let audit_key = require_audit_key(&session)?;
-    let access_token = get_drive_access_token(&app, &auth_runtime).await?;
-    let drive_client = drive::GoogleDriveClient::new(access_token);
+    let drive_client = get_storage_client(&app, &auth_runtime).await?;
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
 
@@ -1056,6 +1050,7 @@ pub fn kiosk_lock(
     }
     auth::TokenStore::delete(&auth::CredentialManagerTokenStore)
         .map_err(|error| error.to_string())?;
+    S3CredentialStore::delete().map_err(|error| error.to_string())?;
     let current = auth_runtime.state().map_err(|error| error.to_string())?;
     if current != auth::AuthState::SignedOut {
         auth_runtime
@@ -1099,15 +1094,11 @@ pub async fn run_scheduled_maintenance(app: &AppHandle) -> Result<(), String> {
     {
         return Ok(());
     }
-    let oauth = match auth::GoogleOAuthClient::from_environment() {
-        Ok(oauth) => oauth,
+    let auth_runtime = app.state::<auth::AuthRuntime>();
+    let drive_client = match get_storage_client(app, &auth_runtime).await {
+        Ok(client) => client,
         Err(_) => return Ok(()),
     };
-    let access_token = match oauth.access_token(&auth::CredentialManagerTokenStore).await {
-        Ok(token) => token,
-        Err(_) => return Ok(()),
-    };
-    let drive_client = drive::GoogleDriveClient::new(access_token);
     let now = sync::Clock::now_unix(&sync::SystemClock);
     let actor = audit::default_actor();
     let _ =
@@ -1115,35 +1106,215 @@ pub async fn run_scheduled_maintenance(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn get_drive_access_token(
+async fn get_storage_client(
     app: &AppHandle,
     auth_runtime: &auth::AuthRuntime,
-) -> Result<String, String> {
-    let oauth = auth::GoogleOAuthClient::from_environment().map_err(|error| error.to_string())?;
-    match oauth.access_token(&auth::CredentialManagerTokenStore).await {
-        Ok(token) => Ok(token),
-        Err(error) => {
-            if auth_runtime.state().ok() == Some(auth::AuthState::Authorized) {
-                let _ = auth_runtime.transition(auth::AuthState::AuthRequired);
-            }
-            let _ = app.emit("auth-required", error.to_string());
-            Err(error.to_string())
+) -> Result<StorageClient, String> {
+    let settings = load_storage_settings(app)?;
+    match settings.provider {
+        StorageProvider::GoogleDrive => {
+            let oauth = auth::GoogleOAuthClient::from_environment()
+                .map_err(|error| error.to_string())?;
+            let access_token = match oauth
+                .access_token(&auth::CredentialManagerTokenStore)
+                .await
+            {
+                Ok(token) => token,
+                Err(error) => {
+                    if auth_runtime.state().ok() == Some(auth::AuthState::Authorized) {
+                        let _ = auth_runtime.transition(auth::AuthState::AuthRequired);
+                    }
+                    let _ = app.emit("auth-required", error.to_string());
+                    return Err(error.to_string());
+                }
+            };
+            Ok(StorageClient::Google(drive::GoogleDriveClient::new(
+                access_token,
+            )))
+        }
+        provider => {
+            let config = settings
+                .active_s3()
+                .cloned()
+                .ok_or_else(|| format!("{} is not configured yet.", provider.label()))?;
+            let credentials = S3CredentialStore::load()
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    "S3 credentials are missing. Save the storage connection again.".to_string()
+                })?;
+            let client = storage::S3DriveClient::new(&config, &credentials)
+                .map_err(|error| error.to_string())?;
+            Ok(StorageClient::S3(client))
         }
     }
 }
 
+fn local_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map_err(|error| error.to_string())
+}
+
+fn load_storage_settings(app: &AppHandle) -> Result<StorageSettings, String> {
+    let path = storage::settings_path(&local_data_dir(app)?);
+    storage::load_settings(&path).map_err(|error| error.to_string())
+}
+
+fn save_storage_settings(app: &AppHandle, settings: &StorageSettings) -> Result<(), String> {
+    let path = storage::settings_path(&local_data_dir(app)?);
+    storage::save_settings(&path, settings).map_err(|error| error.to_string())
+}
+
+fn storage_settings_view(
+    settings: &StorageSettings,
+    s3_has_credentials: bool,
+) -> StorageSettingsView {
+    StorageSettingsView {
+        provider: settings.provider,
+        provider_label: settings.provider.label().to_string(),
+        s3: settings.s3.clone(),
+        s3_has_credentials,
+    }
+}
+
+fn storage_has_s3_credentials() -> Result<bool, String> {
+    S3CredentialStore::load()
+        .map(|credentials| credentials.is_some())
+        .map_err(|error| error.to_string())
+}
+
+/// Clears local remote mappings when the active provider changes and a
+/// database already exists. Refuses the switch if the database cannot be
+/// opened so stale provider object IDs are never mixed with a new provider.
+fn reset_remote_mappings_for_switch(
+    app: &AppHandle,
+    db_runtime: &db::DbRuntime,
+    current: StorageProvider,
+    next: StorageProvider,
+) -> Result<(), String> {
+    if current == next {
+        return Ok(());
+    }
+    let path = db_path(app)?;
+    if !path.try_exists().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    ensure_db_open(app, db_runtime)?;
+    db_runtime
+        .with_conn(db::reset_remote_mappings)
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
-pub fn get_auth_state(runtime: State<'_, auth::AuthRuntime>) -> Result<auth::AuthState, String> {
-    let tokens = auth::TokenStore::load(&auth::CredentialManagerTokenStore)
+pub fn get_storage_settings(app: AppHandle) -> Result<StorageSettingsView, String> {
+    let settings = load_storage_settings(&app)?;
+    let has_credentials = storage_has_s3_credentials()?;
+    Ok(storage_settings_view(&settings, has_credentials))
+}
+
+#[tauri::command]
+pub fn set_storage_provider(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    provider: StorageProvider,
+) -> Result<StorageSettingsView, String> {
+    let mut settings = load_storage_settings(&app)?;
+    if settings.provider != provider {
+        reset_remote_mappings_for_switch(&app, &db_runtime, settings.provider, provider)?;
+        settings.provider = provider;
+        if provider.is_s3()
+            && settings
+                .s3
+                .as_ref()
+                .is_some_and(|config| config.provider != provider)
+        {
+            settings.s3 = None;
+        }
+        save_storage_settings(&app, &settings)?;
+    }
+    let has_credentials = storage_has_s3_credentials()?;
+    Ok(storage_settings_view(&settings, has_credentials))
+}
+
+#[tauri::command]
+pub async fn save_s3_config(
+    app: AppHandle,
+    db_runtime: State<'_, db::DbRuntime>,
+    config: S3Config,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+) -> Result<StorageSettingsView, String> {
+    let access_key_id = access_key_id.map(Zeroizing::new);
+    let secret_access_key = secret_access_key.map(Zeroizing::new);
+    let provided_access = access_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let provided_secret = secret_access_key
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let credentials = match (provided_access, provided_secret) {
+        (Some(access), Some(secret)) => {
+            S3Credentials::new(access, secret.as_str()).map_err(|error| error.to_string())?
+        }
+        (None, None) => S3CredentialStore::load()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Enter the S3 access key ID and secret access key.".to_string())?,
+        _ => {
+            return Err("Enter both the S3 access key ID and secret access key.".to_string());
+        }
+    };
+    let config = config.normalized().map_err(|error| error.to_string())?;
+    let client = storage::S3DriveClient::new(&config, &credentials)
         .map_err(|error| error.to_string())?;
+    client
+        .test_connection()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let current = load_storage_settings(&app)?;
+    reset_remote_mappings_for_switch(&app, &db_runtime, current.provider, config.provider)?;
+    S3CredentialStore::save(&credentials).map_err(|error| error.to_string())?;
+    let mut next = current;
+    next.provider = config.provider;
+    next.s3 = Some(config);
+    save_storage_settings(&app, &next)?;
+    let has_credentials = storage_has_s3_credentials()?;
+    Ok(storage_settings_view(&next, has_credentials))
+}
+
+#[tauri::command]
+pub fn get_auth_state(
+    app: AppHandle,
+    runtime: State<'_, auth::AuthRuntime>,
+) -> Result<auth::AuthState, String> {
+    let settings = load_storage_settings(&app)?;
+    let has_credentials = match settings.provider {
+        StorageProvider::GoogleDrive => auth::TokenStore::load(&auth::CredentialManagerTokenStore)
+            .map_err(|error| error.to_string())?
+            .is_some(),
+        _ => {
+            settings.active_s3().is_some()
+                && S3CredentialStore::load()
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+        }
+    };
     runtime
-        .restore_from_credentials(tokens.is_some())
+        .restore_from_credentials(has_credentials)
         .map_err(|error| error.to_string())?;
     runtime.state().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 pub async fn sign_in(runtime: State<'_, auth::AuthRuntime>, app: AppHandle) -> Result<(), String> {
+    let settings = load_storage_settings(&app)?;
+    if settings.provider.is_s3() {
+        return Err(
+            "Google Drive sign-in is not used while an S3-compatible provider is active."
+                .to_string(),
+        );
+    }
     runtime
         .transition(auth::AuthState::Refreshing)
         .map_err(|error| error.to_string())?;
@@ -1178,9 +1349,20 @@ pub async fn sign_in(runtime: State<'_, auth::AuthRuntime>, app: AppHandle) -> R
 }
 
 #[tauri::command]
-pub fn sign_out(runtime: State<'_, auth::AuthRuntime>) -> Result<(), String> {
-    auth::TokenStore::delete(&auth::CredentialManagerTokenStore)
-        .map_err(|error| error.to_string())?;
+pub fn sign_out(
+    app: AppHandle,
+    runtime: State<'_, auth::AuthRuntime>,
+) -> Result<(), String> {
+    let settings = load_storage_settings(&app)?;
+    match settings.provider {
+        StorageProvider::GoogleDrive => {
+            auth::TokenStore::delete(&auth::CredentialManagerTokenStore)
+                .map_err(|error| error.to_string())?;
+        }
+        _ => {
+            S3CredentialStore::delete().map_err(|error| error.to_string())?;
+        }
+    }
     let current = runtime.state().map_err(|error| error.to_string())?;
     if current != auth::AuthState::SignedOut {
         runtime
@@ -1192,25 +1374,11 @@ pub fn sign_out(runtime: State<'_, auth::AuthRuntime>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn create_drive_vault_folder(
+    app: AppHandle,
     runtime: State<'_, auth::AuthRuntime>,
 ) -> Result<drive::DriveObject, String> {
-    let oauth = auth::GoogleOAuthClient::from_environment().map_err(|error| error.to_string())?;
-    let access_token = match oauth.access_token(&auth::CredentialManagerTokenStore).await {
-        Ok(token) => token,
-        Err(error) => {
-            if runtime
-                .state()
-                .map_err(|state_error| state_error.to_string())?
-                == auth::AuthState::Authorized
-            {
-                runtime
-                    .transition(auth::AuthState::AuthRequired)
-                    .map_err(|state_error| state_error.to_string())?;
-            }
-            return Err(error.to_string());
-        }
-    };
-    drive::create_vault_folder(&drive::GoogleDriveClient::new(access_token))
+    let drive_client = get_storage_client(&app, &runtime).await?;
+    drive::create_vault_folder(&drive_client)
         .await
         .map_err(|error| error.to_string())
 }

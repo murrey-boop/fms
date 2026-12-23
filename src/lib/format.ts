@@ -129,6 +129,57 @@ export function driveStateLabel(state: string): string {
   }
 }
 
+export function connectionStateLabel(state: string): string {
+  return driveStateLabel(state);
+}
+
+export const S3_PROVIDER_OPTIONS = [
+  { value: "cloudflare_r2", label: "Cloudflare R2" },
+  { value: "backblaze_b2", label: "Backblaze B2" },
+  { value: "aws_s3", label: "AWS S3" },
+  { value: "wasabi", label: "Wasabi" },
+] as const;
+
+export function providerLabel(provider: string): string {
+  switch (provider) {
+    case "google_drive":
+      return "Google Drive";
+    case "cloudflare_r2":
+      return "Cloudflare R2";
+    case "backblaze_b2":
+      return "Backblaze B2";
+    case "aws_s3":
+      return "AWS S3";
+    case "wasabi":
+      return "Wasabi";
+    default:
+      return provider;
+  }
+}
+
+export function s3EndpointPreview(
+  provider: string,
+  region: string,
+  accountId: string
+): string {
+  const cleanRegion = region.trim();
+  const cleanAccount = accountId.trim();
+  switch (provider) {
+    case "cloudflare_r2":
+      return cleanAccount
+        ? `https://${cleanAccount}.r2.cloudflarestorage.com`
+        : "https://<account-id>.r2.cloudflarestorage.com";
+    case "backblaze_b2":
+      return `https://s3.${cleanRegion || "<region>"}.backblazeb2.com`;
+    case "aws_s3":
+      return `https://s3.${cleanRegion || "<region>"}.amazonaws.com`;
+    case "wasabi":
+      return `https://s3.${cleanRegion || "<region>"}.wasabisys.com`;
+    default:
+      return "";
+  }
+}
+
 export function auditEventTone(event: string): Tone {
   if (event.includes("purged") || event.includes("tamper") || event.includes("failed")) {
     return "danger";

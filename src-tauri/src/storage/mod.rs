@@ -2,16 +2,12 @@
 
 pub mod s3;
 
-use crate::auth::AuthError;
 use crate::drive::{
     ChangesPage, DriveApi, DriveError, DriveObject, GoogleDriveClient, NewDriveFile,
 };
 use async_trait::async_trait;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use thiserror::Error;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -115,7 +111,11 @@ impl S3Config {
                 validate_region(&region)?;
                 (region, None)
             }
-            StorageProvider::GoogleDrive => unreachable!("checked above"),
+            StorageProvider::GoogleDrive => {
+                return Err(StorageError::InvalidConfiguration(
+                    "Choose Cloudflare R2, Backblaze B2, AWS S3, or Wasabi.".to_string(),
+                ))
+            }
         };
 
         let config = Self {
@@ -278,19 +278,20 @@ pub fn load_settings(path: &Path) -> Result<StorageSettings, StorageError> {
         }
         Err(error) => return Err(StorageError::Io(error)),
     };
-    let settings: StorageSettings =
+    let mut settings: StorageSettings =
         serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidSettings)?;
     if let Some(config) = settings.s3.clone() {
-        let normalized = config.normalized()?;
-        if normalized != settings.s3.clone().unwrap_or_else(|| normalized.clone()) {
-            return Err(StorageError::InvalidSettings);
-        }
+        settings.s3 = Some(config.normalized()?);
     }
     Ok(settings)
 }
 
 pub fn save_settings(path: &Path, settings: &StorageSettings) -> Result<(), StorageError> {
-    let payload = serde_json::to_vec_pretty(settings).map_err(|_| StorageError::InvalidSettings)?;
+    let mut settings = settings.clone();
+    if let Some(config) = settings.s3.clone() {
+        settings.s3 = Some(config.normalized()?);
+    }
+    let payload = serde_json::to_vec_pretty(&settings).map_err(|_| StorageError::InvalidSettings)?;
     let parent = path.parent().ok_or(StorageError::InvalidSettings)?;
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -539,21 +540,6 @@ impl DriveApi for StorageClient {
         }
     }
 }
-
-/// Credentials are stored in the OS credential store and never returned to the
-/// frontend. This helper is used by tests that cover secret chunking.
-#[allow(dead_code)]
-fn _base64_encode_op_id(op_id: &str) -> String {
-    URL_SAFE_NO_PAD.encode(op_id.as_bytes())
-}
-
-#[allow(dead_code)]
-fn _zeroize_auth_error(error: AuthError) -> String {
-    error.to_string()
-}
-
-#[allow(dead_code)]
-struct _NoMutexUse(Mutex<()>);
 
 #[cfg(test)]
 mod tests {

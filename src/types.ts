@@ -132,3 +132,25 @@ export type ImportReport = {
 
 export type RestoreCredKind = "passphrase" | "recovery_key";
 export type RestoreMode = "download_all" | "on_demand";
+
+export type StorageProvider =
+  | "google_drive"
+  | "cloudflare_r2"
+  | "backblaze_b2"
+  | "aws_s3"
+  | "wasabi";
+
+export type S3Config = {
+  provider: StorageProvider;
+  bucket: string;
+  key_prefix: string;
+  region: string;
+  account_id: string | null;
+};
+
+export type StorageSettings = {
+  provider: StorageProvider;
+  provider_label: string;
+  s3: S3Config | null;
+  s3_has_credentials: boolean;
+};

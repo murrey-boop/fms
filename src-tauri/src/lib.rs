@@ -9,6 +9,7 @@ pub mod import;
 pub mod paths;
 pub mod publish;
 pub mod retention;
+pub mod storage;
 pub mod sync;
 pub mod vault;
 
@@ -135,6 +136,9 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::set_autostart_enabled,
             commands::kiosk_lock,
             commands::get_auth_state,
+            commands::get_storage_settings,
+            commands::set_storage_provider,
+            commands::save_s3_config,
             commands::sign_in,
             commands::sign_out,
             commands::create_drive_vault_folder

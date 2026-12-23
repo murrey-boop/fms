@@ -1,7 +1,15 @@
 import type { FormEvent } from "react";
-import type { AuthState, FileRow, RetentionPolicy } from "../types";
-import { driveStateLabel } from "../lib/format";
+import type {
+  AuthState,
+  FileRow,
+  RetentionPolicy,
+  S3Config,
+  StorageProvider,
+  StorageSettings,
+} from "../types";
+import { connectionStateLabel, providerLabel } from "../lib/format";
 import { Icon } from "../components/Icon";
+import { S3ConfigForm } from "../components/S3ConfigForm";
 import {
   Badge,
   Callout,
@@ -44,7 +52,11 @@ export function SettingsPage({
   authState,
   authBusy,
   authError,
-  driveMessage,
+  storageSettings,
+  storageBusy,
+  storageMessage,
+  onSelectProvider,
+  onSaveS3Config,
   onSignIn,
   onSignOut,
   onCreateDriveFolder,
@@ -78,12 +90,26 @@ export function SettingsPage({
   authState: AuthState;
   authBusy: boolean;
   authError: string | null;
-  driveMessage: string | null;
+  storageSettings: StorageSettings | null;
+  storageBusy: boolean;
+  storageMessage: string | null;
+  onSelectProvider: (provider: StorageProvider) => Promise<boolean>;
+  onSaveS3Config: (
+    config: S3Config,
+    accessKeyId: string | null,
+    secretAccessKey: string | null
+  ) => Promise<boolean>;
   onSignIn: () => void;
   onSignOut: () => void;
   onCreateDriveFolder: () => void;
 }) {
   const authorized = authState === "authorized";
+  const activeProvider = storageSettings?.provider ?? "google_drive";
+  const activeProviderLabel =
+    storageSettings?.provider_label ?? providerLabel(activeProvider);
+  const googleActive = activeProvider === "google_drive";
+  const s3Active = activeProvider !== "google_drive";
+  const providerBusy = authBusy || storageBusy;
   const holdFolders = Array.from(
     new Set(
       [...files, ...trash].flatMap((file) => {
@@ -111,6 +137,16 @@ export function SettingsPage({
           {settingsMessage}
         </Callout>
       )}
+      {storageMessage && (
+        <Callout icon="checkCircle" tone="success">
+          {storageMessage}
+        </Callout>
+      )}
+      {authError && (
+        <Callout icon="alert" tone="danger">
+          {authError}
+        </Callout>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card className="space-y-4 p-5 sm:p-6">
@@ -122,37 +158,51 @@ export function SettingsPage({
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/35 px-4 py-3">
             <div>
               <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
-                Authorization
+                {googleActive ? "Active provider" : "Available provider"}
               </p>
               <p className="mt-1 text-sm font-medium text-foreground">
-                {driveStateLabel(authState)}
+                {googleActive ? connectionStateLabel(authState) : "Not selected"}
               </p>
             </div>
-            <Badge
-              tone={
-                authorized
-                  ? "primary"
-                  : authState === "auth_required"
-                    ? "warning"
-                    : "neutral"
-              }
-            >
-              <span
-                className={cx(
-                  "size-1.5 rounded-full",
-                  authorized ? "bg-primary" : "bg-current"
-                )}
-              />
-              {authState.replace(/_/g, " ")}
-            </Badge>
+            {googleActive ? (
+              <Badge
+                tone={
+                  authorized
+                    ? "primary"
+                    : authState === "auth_required"
+                      ? "warning"
+                      : "neutral"
+                }
+              >
+                <span
+                  className={cx(
+                    "size-1.5 rounded-full",
+                    authorized ? "bg-primary" : "bg-current"
+                  )}
+                />
+                {authState.replace(/_/g, " ")}
+              </Badge>
+            ) : (
+              <Badge tone="neutral">Available</Badge>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-2">
-            {authorized ? (
+            {!googleActive ? (
+              <button
+                className={btn.secondary}
+                disabled={providerBusy}
+                onClick={() => void onSelectProvider("google_drive")}
+                type="button"
+              >
+                <Icon name="cloud" size={16} />
+                Use Google Drive
+              </button>
+            ) : authorized ? (
               <>
                 <button
                   className={btn.secondary}
-                  disabled={authBusy}
+                  disabled={providerBusy}
                   onClick={onCreateDriveFolder}
                   type="button"
                 >
@@ -161,7 +211,7 @@ export function SettingsPage({
                 </button>
                 <button
                   className={btn.ghost}
-                  disabled={authBusy}
+                  disabled={providerBusy}
                   onClick={onSignOut}
                   type="button"
                 >
@@ -171,7 +221,7 @@ export function SettingsPage({
             ) : (
               <button
                 className={btn.primary}
-                disabled={authBusy}
+                disabled={providerBusy}
                 onClick={onSignIn}
                 type="button"
               >
@@ -181,19 +231,70 @@ export function SettingsPage({
             )}
           </div>
 
-          {authError && (
-            <Callout icon="alert" tone="danger">
-              {authError}
-            </Callout>
-          )}
-          {driveMessage && (
-            <Callout icon="checkCircle" tone="success">
-              {driveMessage}
-            </Callout>
-          )}
           <p className="text-xs leading-relaxed text-muted-foreground">
             Google Docs, Sheets, and Slides are not supported. Tokens stay in the operating
-            system credential store and are never returned to this interface.
+            system credential store and are never returned to this interface. Switching the
+            active provider clears local sync state and resets remote mappings so files
+            re-upload to the new provider.
+          </p>
+        </Card>
+
+        <Card className="space-y-4 p-5 sm:p-6">
+          <SectionHeading
+            description="Cloudflare R2, Backblaze B2, AWS S3, or Wasabi. Encrypted vault objects are stored in your bucket under VaultSync/."
+            icon="cloud"
+            title="S3-compatible storage"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/35 px-4 py-3">
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
+                {s3Active ? "Active provider" : "Available provider"}
+              </p>
+              <p className="mt-1 text-sm font-medium text-foreground">
+                {s3Active
+                  ? `${activeProviderLabel} · ${connectionStateLabel(authState)}`
+                  : "Not selected"}
+              </p>
+            </div>
+            {s3Active ? (
+              <Badge tone={authorized ? "primary" : "neutral"}>
+                <span
+                  className={cx(
+                    "size-1.5 rounded-full",
+                    authorized ? "bg-primary" : "bg-current"
+                  )}
+                />
+                {authorized ? "authorized" : authState.replace(/_/g, " ")}
+              </Badge>
+            ) : (
+              <Badge tone="neutral">Available</Badge>
+            )}
+          </div>
+
+          {s3Active && authorized && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                className={btn.ghost}
+                disabled={providerBusy}
+                onClick={onSignOut}
+                type="button"
+              >
+                Remove stored credentials
+              </button>
+            </div>
+          )}
+
+          <S3ConfigForm
+            busy={providerBusy}
+            hasStoredCredentials={storageSettings?.s3_has_credentials ?? false}
+            initialConfig={storageSettings?.s3 ?? null}
+            onSave={onSaveS3Config}
+          />
+
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            Use a dedicated bucket or key prefix for Vault Sync. Access keys and secrets are
+            stored in the operating system credential store, are never returned to this
+            interface, and are never written to logs.
           </p>
         </Card>
 
@@ -245,8 +346,8 @@ export function SettingsPage({
                 Kiosk / shared-PC mode
               </p>
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                Flush sync, lock the vault, and remove OAuth tokens and the cached database key
-                after 10 minutes of inactivity or on lock.
+                Flush sync, lock the vault, and remove storage credentials and the cached
+                database key after 10 minutes of inactivity or on lock.
               </p>
             </div>
             <Switch
@@ -275,8 +376,8 @@ export function SettingsPage({
                 />
               </div>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                After a kiosk lock you will sign in to Google Drive and restore from Drive
-                again on this device.
+                After a kiosk lock you will reconnect your storage provider and restore
+                from the remote vault again on this device.
               </p>
               <button
                 className={btn.danger}
@@ -531,7 +632,8 @@ export function SettingsPage({
           </form>
           <Callout icon="info" tone="neutral">
             A weak passphrase can be attacked offline against the encrypted key file stored in
-            Google Drive. Use at least 12 characters and aim for a zxcvbn score of 3 or higher.
+            your remote storage provider. Use at least 12 characters and aim for a zxcvbn score
+            of 3 or higher.
           </Callout>
         </Card>
 
@@ -542,33 +644,58 @@ export function SettingsPage({
             title="Data residency & privacy"
           />
           <div className="space-y-3 text-sm leading-relaxed text-muted-foreground">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/[0.06] px-3.5 py-3">
+            <div
+              className={cx(
+                "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-3",
+                googleActive
+                  ? "border-primary/25 bg-primary/[0.06]"
+                  : "border-border bg-muted/35"
+              )}
+            >
               <div>
                 <p className="text-sm font-medium text-foreground">Google Drive</p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Default provider · encrypted vault objects in your own Drive
+                  OAuth provider · encrypted vault objects in your own Drive
                 </p>
               </div>
-              <Badge tone={authorized ? "primary" : "neutral"}>
-                {authorized ? "Active" : "Primary"}
+              <Badge tone={googleActive ? "primary" : "neutral"}>
+                {googleActive ? (authorized ? "Active" : "Selected") : "Available"}
               </Badge>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/35 px-3.5 py-3">
+            <div
+              className={cx(
+                "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-3",
+                s3Active
+                  ? "border-primary/25 bg-primary/[0.06]"
+                  : "border-border bg-muted/35"
+              )}
+            >
               <div>
-                <p className="text-sm font-medium text-foreground">S3-compatible storage</p>
+                <p className="text-sm font-medium text-foreground">
+                  S3-compatible storage
+                </p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Second provider option · Cloudflare R2, Backblaze B2, AWS S3, Wasabi
+                  Cloudflare R2, Backblaze B2, AWS S3, Wasabi · stored in your bucket
                 </p>
               </div>
-              <Badge tone="neutral">Planned</Badge>
+              <Badge tone={s3Active ? "primary" : "neutral"}>
+                {s3Active
+                  ? authorized
+                    ? "Active"
+                    : "Selected"
+                  : "Available"}
+              </Badge>
             </div>
             <p>
-              Encrypted ciphertext is stored in your own Google Drive account, which Google may
-              host outside Kenya. The vendor cannot read your files, file names, or keys.
+              Encrypted ciphertext is stored in the account of your active provider
+              ({activeProviderLabel}), which may host data outside Kenya. The vendor cannot
+              read your files, file names, or keys.
             </p>
             <p>
-              Vault Sync requests only the <code className="font-mono text-foreground">drive.file</code>{" "}
-              scope. File names, contents, and keys are encrypted locally before upload.
+              Google Drive uses the{" "}
+              <code className="font-mono text-foreground">drive.file</code> scope. S3-compatible
+              storage uses your bucket access keys. File names, contents, and keys are encrypted
+              locally before upload.
             </p>
             <p>
               Lost passphrase and lost recovery key means the vault is unrecoverable. There is
