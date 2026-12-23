@@ -15,15 +15,17 @@ Phases 1–7 and the follow-up hardening phases A–E are implemented:
 - Streaming and in-memory XChaCha20-Poly1305 chunked file encryption/decryption with header-bound metadata AAD; Argon2id passphrase envelope and Base32 recovery-key envelope
 - OAuth 2.0 PKCE loopback sign-in (`drive.file` scope), serialized token refresh, and auth state machine
 - Google Drive v3 client for root `VaultSync` discovery/creation, 1 MiB chunked resumable ciphertext uploads, downloads, change pages, `op_id` lookup, and trash
+- S3-compatible storage adapter (`rust-s3`) for Cloudflare R2, Backblaze B2, AWS S3, and Wasabi: path-style HTTPS endpoints, configurable key prefix under `VaultSync/`, lazy folder markers, snapshot-diff change tracking, unique immutable ciphertext keys with logical UUID names and `op_id` metadata, and safe error mapping. Access keys and secrets are stored together in the OS credential store (chunked for the Windows limit) and are never returned to the frontend or written to logs
+- Provider selection in Settings and the setup wizard. Google Drive remains the default; switching provider while a vault exists clears local sync state, resets remote mappings, and marks active local files dirty so they re-upload to the new provider
 - Sync engine with 9-row conflict decision matrix, mass-delete guard, exponential backoff/dead-letter retry policy, `in_progress` crash recovery, file-identity rename detection (NTFS file index on Windows, inode on Unix), OS Recycle Bin deletion via the `trash` crate with app-managed fallback, ciphertext quarantine for undecryptable or hash-mismatched downloads, conflict copies, preserved `file_versions` history for uploads/downloads, and stable object-UUID mapping for new Drive objects
 - Disaster recovery with `VaultSync` Drive layout, encrypted `VACUUM INTO` DB snapshots (local + optional second location + Drive), encrypted manifest segments (including soft-delete, legal-hold, and retention state), encrypted audit segments, `data/*.vault` header rebuild fallback, `verify_vault`, and `restore_vault`
 - Keyed BLAKE3 v2 audit hash chain using the `audit` HKDF subkey, legacy v1 chain migration, chain-head display/export, and UI/security documentation that the log is tamper-evident (not tamper-proof) and app-observed only
 - Retention policy, soft-delete Trash, version pruning, permanent purge, legal hold, and a scheduled maintenance loop (hourly plus after unlock/restore) that purges expired trash and prunes expired versions
 - Safety hardening: native folder/save dialogs, default absolute sync folder under Documents (`VaultSync`), best-effort BitLocker notice for the plaintext local sync folder, single-instance lock, opt-in start-with-Windows autostart, and kiosk/shared-PC lock (flush sync, lock vault, remove tokens and cached DB key from keyring, optional plaintext cache removal)
 - Bulk import of selected files or folders into the local sync folder with Windows-safe sanitized paths, symlink/hidden/system-junk skipping, `skip` (default) or numbered `rename` collision handling, cancellable progress events, and automatic follow-up sync
-- Mandatory first-run production setup checklist after unlock (Drive connection, local folder, disk-encryption review or explicit risk acceptance, first encrypted backup snapshot, retention policy saved, audit-chain verification, and 8-hour auto-sync acknowledgement) with a per-device completion marker
-- In-app 8-hour automatic sync while Vault Sync is open, unlocked, Drive-authorized, and configured with a local folder (plus catch-up after unlock, after imports, and manual sync); custom ink/citron desktop icon set generated from `src-tauri/icons/app-icon.svg`
-- Storage-provider direction: Google Drive is the active default provider; S3-compatible storage (Cloudflare R2, Backblaze B2, AWS S3, Wasabi) is the planned second provider; Cloudinary is intentionally not part of the design
+- Mandatory first-run production setup checklist after unlock (storage provider connection, local folder, disk-encryption review or explicit risk acceptance, first encrypted backup snapshot, retention policy saved, audit-chain verification, and 8-hour auto-sync acknowledgement) with a per-device completion marker
+- In-app 8-hour automatic sync while Vault Sync is open, unlocked, storage-authorized, and configured with a local folder (plus catch-up after unlock, after imports, and manual sync); custom ink/citron desktop icon set generated from `src-tauri/icons/app-icon.svg`
+- Storage providers: Google Drive is the active default; S3-compatible storage supports Cloudflare R2, Backblaze B2, AWS S3, and Wasabi. Cloudinary is intentionally not part of the design
 - Optional `PublishProvider` boundary (disabled by default; explicit unencrypted confirmation)
 - GitHub Actions CI for Ubuntu and Windows (`fmt`, `clippy`, `test`, `npm build`, `cargo audit`) plus an unsigned Windows MSI/NSIS artifact job
 - Compliance and privacy documentation (`docs/COMPLIANCE.md`, `docs/PRIVACY_NOTICE.md`)
@@ -38,7 +40,7 @@ Real-account acceptance testing requires a Google OAuth Desktop client ID
 - **Lost passphrase and lost recovery key = unrecoverable.** Vault Sync has no
   server-side key escrow or backdoor; if both credentials are lost, the vault
   contents cannot be decrypted.
-- **Unsynced changes are lost if the disk dies.** Encrypted Drive backup only
+- **Unsynced changes are lost if the disk dies.** Encrypted remote backup only
   includes what has been synced or backed up; run `Sync now` and
   `Create backup now` before hardware changes.
 - **The local sync folder is plaintext on disk.** Protect it with OS disk

@@ -4,6 +4,7 @@ import type {
   DiskEncryptionReport,
   RestoreCredKind,
   RestoreMode,
+  StorageProvider,
   SyncStatus,
 } from "../types";
 import {
@@ -46,6 +47,9 @@ export function OverviewPage({
   authBusy,
   authError,
   onSignIn,
+  onOpenSettings,
+  providerLabel,
+  storageProvider,
   onChooseLocalFolder,
   onSyncNow,
   onCreateBackup,
@@ -79,6 +83,9 @@ export function OverviewPage({
   authBusy: boolean;
   authError: string | null;
   onSignIn: () => void;
+  onOpenSettings: () => void;
+  providerLabel: string;
+  storageProvider: StorageProvider;
   onChooseLocalFolder: () => void;
   onSyncNow: (allowMassDelete?: boolean) => void;
   onCreateBackup: () => void;
@@ -120,23 +127,35 @@ export function OverviewPage({
             <div>
               <p className="font-medium">
                 {authState === "auth_required"
-                  ? "Google Drive needs to be reconnected."
-                  : "Google Drive is not connected yet."}
+                  ? `${providerLabel} needs to be reconnected.`
+                  : `${providerLabel} is not connected yet.`}
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 Connect your account to upload, download, verify, or restore encrypted
                 objects. Local vault controls keep working offline.
               </p>
             </div>
-            <button
-              className={btn.primary}
-              disabled={authBusy}
-              onClick={onSignIn}
-              type="button"
-            >
-              <Icon name="cloud" size={16} />
-              {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
-            </button>
+            {storageProvider === "google_drive" ? (
+              <button
+                className={btn.primary}
+                disabled={authBusy}
+                onClick={onSignIn}
+                type="button"
+              >
+                <Icon name="cloud" size={16} />
+                {authBusy ? "Waiting for Google…" : "Connect Google Drive"}
+              </button>
+            ) : (
+              <button
+                className={btn.primary}
+                disabled={authBusy}
+                onClick={onOpenSettings}
+                type="button"
+              >
+                <Icon name="cloud" size={16} />
+                Open storage settings
+              </button>
+            )}
           </div>
           {authError && <p className="mt-2 text-xs text-destructive">{authError}</p>}
         </Callout>
@@ -184,7 +203,7 @@ export function OverviewPage({
                 </button>
                 {!authorized && (
                   <span className="text-xs text-muted-foreground">
-                    Connect Drive to sync.
+                    Connect storage to sync.
                   </span>
                 )}
               </div>
@@ -376,7 +395,7 @@ export function OverviewPage({
           <div className="flex flex-wrap items-center gap-2">
             <p className="min-w-56 flex-1 break-all rounded-xl border border-border bg-muted/55 px-3.5 py-2.5 font-mono text-xs text-foreground">
               {secondaryBackupDir ||
-                "Not selected — backups stay in Google Drive and local app data"}
+                `Not selected — backups stay in ${providerLabel} and local app data`}
             </p>
             <button
               className={btn.secondary}
@@ -420,7 +439,7 @@ export function OverviewPage({
             type="button"
           >
             <Icon name="restore" size={15} />
-            {restoreOpen ? "Hide restore" : "Restore from Drive"}
+            {restoreOpen ? "Hide restore" : "Restore from storage"}
           </button>
         </div>
 
@@ -434,7 +453,7 @@ export function OverviewPage({
           <div className="animate-rise rounded-xl border border-border bg-muted/35 p-4">
             <div className="mb-3">
               <p className="text-sm font-semibold text-foreground">
-                Restore vault from Google Drive
+                Restore vault from {providerLabel}
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 This replaces the local index with the newest valid snapshot or manifest
