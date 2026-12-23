@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta name="google-site-verification" content="Iy9dQI_9DohjF6d09PTgnur3dEEtfvHvC-4ne3xABXs" />
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Vault Sync — Offline-First Encrypted File Manager</title>
@@ -30,7 +31,8 @@
     <h2>Overview</h2>
     <p>
       <strong>Vault Sync</strong> is a desktop application built with Tauri and Rust that keeps a local
-      folder on your Windows computer synchronized with your own Google Drive account when an
+      folder on your Windows computer synchronized with your own Google Drive account or
+      S3-compatible bucket when an
       internet connection is available.
     </p>
 
@@ -38,7 +40,7 @@
     <ul>
       <li><strong>Offline-first:</strong> Your files live locally and remain fully accessible without internet access.</li>
       <li><strong>Zero-knowledge encryption:</strong> Files and file names are encrypted on your computer using XChaCha20-Poly1305 before upload.</li>
-      <li><strong>Least-privilege Google Drive access:</strong> Vault Sync requests only the <code>https://www.googleapis.com/auth/drive.file</code> scope, accessing only the encrypted files and backup metadata it creates inside its <code>VaultSync</code> folder.</li>
+      <li><strong>Scoped storage access:</strong> Google Drive uses only the <code>https://www.googleapis.com/auth/drive.file</code> scope and the app's <code>VaultSync</code> folder. S3-compatible storage uses the bucket and key prefix you configure. In both cases the provider stores only encrypted files and backup metadata.</li>
       <li><strong>No vendor servers:</strong> There are no vendor servers, telemetry, or analytics.</li>
     </ul>
 
