@@ -1483,6 +1483,74 @@ mod tests {
     }
 
     #[test]
+    fn reset_remote_mappings_clears_sync_state_versions_and_active_remote_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        let conn = open_or_create(&path, &[0x61; 32]).expect("create fixture");
+        conn.execute(
+            "INSERT INTO files (id, rel_path, remote_id, remote_md5, remote_rev, state, updated_at)
+             VALUES (1, 'active.txt', 'obj:active', 'md5-a', 'rev-a', 'synced', 1)",
+            [],
+        )
+        .expect("insert active");
+        conn.execute(
+            "INSERT INTO files (id, rel_path, remote_id, remote_md5, remote_rev, state, deleted_at, updated_at)
+             VALUES (2, 'deleted.txt', 'obj:old', 'md5-b', 'rev-b', 'deleted', 5, 1)",
+            [],
+        )
+        .expect("insert deleted");
+        conn.execute(
+            "INSERT INTO file_versions (file_id, version, remote_id, created_at)
+             VALUES (1, 1, 'obj:version', 1)",
+            [],
+        )
+        .expect("insert version");
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES ('changes_page_token', 'tok')",
+            [],
+        )
+        .expect("insert state");
+        conn.execute(
+            "INSERT INTO sync_queue (file_id, op, op_id, status) VALUES (1, 'upload', 'op-1', 'pending')",
+            [],
+        )
+        .expect("insert queue");
+
+        super::reset_remote_mappings(&conn).expect("reset");
+
+        let active: (Option<String>, Option<String>, Option<String>, String) = conn
+            .query_row(
+                "SELECT remote_id, remote_md5, remote_rev, state FROM files WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("active row");
+        assert_eq!(active, (None, None, None, "dirty".to_string()));
+        let deleted: (Option<String>, String) = conn
+            .query_row(
+                "SELECT remote_id, state FROM files WHERE id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("deleted row");
+        assert_eq!(deleted, (None, "deleted".to_string()));
+        let version_remote: Option<String> = conn
+            .query_row("SELECT remote_id FROM file_versions LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("version row");
+        assert_eq!(version_remote, None);
+        let state_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_state", [], |row| row.get(0))
+            .expect("state count");
+        assert_eq!(state_count, 0);
+        let queue_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_queue", [], |row| row.get(0))
+            .expect("queue count");
+        assert_eq!(queue_count, 0);
+    }
+
+    #[test]
     fn move_aside_preserves_old_database_and_creates_a_fresh_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("vault.db");

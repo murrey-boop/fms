@@ -104,9 +104,7 @@ impl S3Config {
                 validate_account_id(&account)?;
                 ("auto".to_string(), Some(account))
             }
-            StorageProvider::BackblazeB2
-            | StorageProvider::AwsS3
-            | StorageProvider::Wasabi => {
+            StorageProvider::BackblazeB2 | StorageProvider::AwsS3 | StorageProvider::Wasabi => {
                 let region = self.region.trim().to_string();
                 validate_region(&region)?;
                 (region, None)
@@ -184,9 +182,9 @@ impl S3Config {
 
 fn validate_bucket(bucket: &str) -> Result<(), StorageError> {
     let bytes = bucket.as_bytes();
-    let valid_chars = bytes
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'.');
+    let valid_chars = bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'.'
+    });
     let valid_edges = bytes
         .first()
         .is_some_and(|byte| byte.is_ascii_alphanumeric())
@@ -270,6 +268,17 @@ impl StorageSettings {
     }
 }
 
+/// True when the active provider or the provider-specific remote location
+/// (bucket, prefix, region, or account) changed. Used to decide whether local
+/// remote mappings must be reset before saving new settings.
+pub fn location_changed(
+    current: &StorageSettings,
+    next_provider: StorageProvider,
+    next_s3: Option<&S3Config>,
+) -> bool {
+    current.provider != next_provider || current.active_s3() != next_s3
+}
+
 pub fn load_settings(path: &Path) -> Result<StorageSettings, StorageError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -291,7 +300,8 @@ pub fn save_settings(path: &Path, settings: &StorageSettings) -> Result<(), Stor
     if let Some(config) = settings.s3.clone() {
         settings.s3 = Some(config.normalized()?);
     }
-    let payload = serde_json::to_vec_pretty(&settings).map_err(|_| StorageError::InvalidSettings)?;
+    let payload =
+        serde_json::to_vec_pretty(&settings).map_err(|_| StorageError::InvalidSettings)?;
     let parent = path.parent().ok_or(StorageError::InvalidSettings)?;
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -375,7 +385,7 @@ impl S3CredentialStore {
                 for index in 0..count {
                     let account = format!("{S3_CHUNK_ACCOUNT_PREFIX}{index}");
                     match Self::entry_for(&account)?.get_password() {
-                        Ok(part) => combined.push_str(&part),
+                        Ok(part) => combined.push_str(&Zeroizing::new(part)),
                         Err(keyring::Error::NoEntry) => {
                             return Err(StorageError::CredentialStorage(
                                 "stored S3 credential chunks are incomplete".to_string(),
@@ -389,8 +399,9 @@ impl S3CredentialStore {
                 combined
             }
         };
-        let credentials: S3Credentials = serde_json::from_str(&serialized)
-            .map_err(|_| StorageError::CredentialStorage("stored S3 credentials are invalid".into()))?;
+        let credentials: S3Credentials = serde_json::from_str(&serialized).map_err(|_| {
+            StorageError::CredentialStorage("stored S3 credentials are invalid".into())
+        })?;
         if credentials.access_key_id.is_empty() || credentials.secret_access_key.is_empty() {
             return Err(StorageError::CredentialStorage(
                 "stored S3 credentials are incomplete".to_string(),
@@ -421,7 +432,7 @@ impl S3CredentialStore {
         for (index, chunk) in chunks.iter().enumerate() {
             let account = format!("{S3_CHUNK_ACCOUNT_PREFIX}{index}");
             Self::entry_for(&account)?
-                .set_password(chunk)
+                .set_password(chunk.as_str())
                 .map_err(|error| StorageError::CredentialStorage(error.to_string()))?;
         }
         Ok(())
@@ -433,12 +444,15 @@ impl S3CredentialStore {
     }
 }
 
-fn chunk_secret(secret: &str) -> Vec<String> {
+fn chunk_secret(secret: &str) -> Vec<Zeroizing<String>> {
     let mut chunks = Vec::new();
-    let mut current = String::new();
+    let mut current = Zeroizing::new(String::new());
     for character in secret.chars() {
         if !current.is_empty() && current.len() + character.len_utf8() > S3_CHUNK_SIZE {
-            chunks.push(std::mem::take(&mut current));
+            chunks.push(std::mem::replace(
+                &mut current,
+                Zeroizing::new(String::new()),
+            ));
         }
         current.push(character);
     }
@@ -544,8 +558,9 @@ impl DriveApi for StorageClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        chunk_manifest, chunk_secret, normalize_key_prefix, parse_chunk_manifest, S3Config,
-        S3Credentials, StorageProvider, S3_CHUNK_LIMIT, S3_CHUNK_SIZE,
+        chunk_manifest, chunk_secret, load_settings, normalize_key_prefix, parse_chunk_manifest,
+        save_settings, settings_path, S3Config, S3Credentials, StorageProvider, S3_CHUNK_LIMIT,
+        S3_CHUNK_SIZE,
     };
 
     fn r2_config() -> S3Config {
@@ -572,9 +587,21 @@ mod tests {
     #[test]
     fn provider_endpoints_are_derived_and_https() {
         let cases = [
-            (StorageProvider::BackblazeB2, "us-west-004", "https://s3.us-west-004.backblazeb2.com"),
-            (StorageProvider::AwsS3, "eu-central-1", "https://s3.eu-central-1.amazonaws.com"),
-            (StorageProvider::Wasabi, "us-east-2", "https://s3.us-east-2.wasabisys.com"),
+            (
+                StorageProvider::BackblazeB2,
+                "us-west-004",
+                "https://s3.us-west-004.backblazeb2.com",
+            ),
+            (
+                StorageProvider::AwsS3,
+                "eu-central-1",
+                "https://s3.eu-central-1.amazonaws.com",
+            ),
+            (
+                StorageProvider::Wasabi,
+                "us-east-2",
+                "https://s3.us-east-2.wasabisys.com",
+            ),
         ];
         for (provider, region, expected) in cases {
             let config = S3Config {
@@ -628,7 +655,8 @@ mod tests {
         let chunks = chunk_secret(&large);
         assert!(chunks.len() >= 3);
         assert!(chunks.iter().all(|chunk| chunk.len() <= S3_CHUNK_SIZE));
-        assert_eq!(chunks.concat(), large);
+        let combined: String = chunks.iter().map(|chunk| chunk.as_str()).collect();
+        assert_eq!(combined, large);
         assert_eq!(
             parse_chunk_manifest(&chunk_manifest(chunks.len())),
             Some(chunks.len())
@@ -637,5 +665,64 @@ mod tests {
             parse_chunk_manifest(&chunk_manifest(S3_CHUNK_LIMIT + 1)),
             None
         );
+    }
+
+    #[test]
+    fn chunk_secret_respects_utf8_boundaries() {
+        let secret = "é".repeat(S3_CHUNK_SIZE);
+        let chunks = chunk_secret(&secret);
+        assert!(chunks.len() >= 2);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= S3_CHUNK_SIZE));
+        let combined: String = chunks.iter().map(|chunk| chunk.as_str()).collect();
+        assert_eq!(combined, secret);
+    }
+
+    #[test]
+    fn location_changed_detects_provider_and_bucket_changes() {
+        let google = crate::storage::StorageSettings::default();
+        let r2 = r2_config().normalized().expect("valid config");
+        let settings = crate::storage::StorageSettings {
+            provider: StorageProvider::CloudflareR2,
+            s3: Some(r2.clone()),
+        };
+        assert!(!crate::storage::location_changed(
+            &settings,
+            StorageProvider::CloudflareR2,
+            Some(&r2)
+        ));
+        assert!(crate::storage::location_changed(
+            &settings,
+            StorageProvider::GoogleDrive,
+            None
+        ));
+        let mut other = r2.clone();
+        other.key_prefix = "other/prefix".to_string();
+        assert!(crate::storage::location_changed(
+            &settings,
+            StorageProvider::CloudflareR2,
+            Some(&other)
+        ));
+        assert!(crate::storage::location_changed(
+            &google,
+            StorageProvider::CloudflareR2,
+            Some(&r2)
+        ));
+    }
+
+    #[test]
+    fn settings_round_trip_never_contains_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = settings_path(dir.path());
+        let settings = crate::storage::StorageSettings {
+            provider: StorageProvider::CloudflareR2,
+            s3: Some(r2_config().normalized().expect("valid config")),
+        };
+        save_settings(&path, &settings).expect("save");
+        let raw = std::fs::read_to_string(&path).expect("read settings");
+        assert!(!raw.contains("access_key"));
+        assert!(!raw.contains("secret_access"));
+        let loaded = load_settings(&path).expect("load");
+        assert_eq!(loaded.provider, StorageProvider::CloudflareR2);
+        assert_eq!(loaded.s3.expect("s3"), settings.s3.expect("s3"));
     }
 }

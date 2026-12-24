@@ -3,8 +3,7 @@
 
 use super::{S3Config, S3Credentials};
 use crate::drive::{
-    ChangesPage, DriveApi, DriveChange, DriveError, DriveObject, NewDriveFile,
-    FOLDER_MIME_TYPE,
+    ChangesPage, DriveApi, DriveChange, DriveError, DriveObject, NewDriveFile, FOLDER_MIME_TYPE,
 };
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -74,13 +73,7 @@ impl S3DriveClient {
     pub async fn test_connection(&self) -> Result<(), DriveError> {
         let (_, status) = self
             .bucket
-            .list_page(
-                self.managed_root.clone(),
-                None,
-                None,
-                None,
-                Some(1),
-            )
+            .list_page(self.managed_root.clone(), None, None, None, Some(1))
             .await
             .map_err(map_s3_error)?;
         if status >= 400 {
@@ -123,7 +116,8 @@ impl S3DriveClient {
         if !valid_rel_path(&rel_key) {
             return Err(DriveError::InvalidConfiguration);
         }
-        Ok((rel_key, self.bucket_key(&rel_key)))
+        let key = self.bucket_key(&rel_key);
+        Ok((rel_key, key))
     }
 
     fn folder_target(&self, metadata: &NewDriveFile) -> Result<(String, String), DriveError> {
@@ -191,7 +185,10 @@ impl S3DriveClient {
         if !valid_rel_path(rel_key) || !valid_segment(raw_name) || raw_name == FOLDER_MARKER {
             return None;
         }
-        let parent_rel = rel_key.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+        let parent_rel = rel_key
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
         let decoded = decode_object_name(raw_name);
         let clean_etag = e_tag.map(clean_etag).filter(|value| !value.is_empty());
         let revision = clean_etag
@@ -249,7 +246,12 @@ impl S3DriveClient {
         if response.status_code() >= 400 {
             return Err(DriveError::StorageStatus(response.status_code()));
         }
-        let mut etag = response.as_str().map(str::to_string).unwrap_or_default();
+        let mut etag = response
+            .headers()
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value)
+            .unwrap_or_default();
         let mut clean = clean_etag(&etag);
         if clean.is_empty() {
             let (head, status) = self
@@ -477,7 +479,14 @@ impl DriveApi for S3DriveClient {
             self.folder_marker_key(&folder_rel)
         };
         match self.bucket.delete_object(key.as_str()).await {
-            Ok(_) => Ok(()),
+            Ok(response) => {
+                let status = response.status_code();
+                if status < 400 || status == 404 {
+                    Ok(())
+                } else {
+                    Err(DriveError::StorageStatus(status))
+                }
+            }
             Err(error) => match map_s3_error(error) {
                 DriveError::NotFound => Ok(()),
                 other => Err(other),
@@ -618,10 +627,7 @@ fn decode_object_name(raw_name: &str) -> DecodedObjectName {
 }
 
 fn clean_etag(raw: &str) -> String {
-    raw.trim()
-        .trim_matches('"')
-        .trim()
-        .to_ascii_lowercase()
+    raw.trim().trim_matches('"').trim().to_ascii_lowercase()
 }
 
 fn is_md5_like(value: &str) -> bool {
@@ -719,7 +725,7 @@ mod tests {
     use super::{
         clean_etag, decode_object_name, decode_snapshot_token, diff_snapshot, encode_object_name,
         encode_snapshot_token, is_md5_like, parse_folder_id, parse_object_id, valid_rel_path,
-        Snapshot, SnapshotEntry, S3DriveClient,
+        S3DriveClient, Snapshot, SnapshotEntry,
     };
     use crate::drive::DriveObject;
     use crate::storage::{S3Config, S3Credentials, StorageProvider};
@@ -775,7 +781,7 @@ mod tests {
 
         let uuid = uuid::Uuid::new_v4();
         let plain = format!("{uuid}.vault");
-        let decoded = decode_object_name(&format!("not-a-uuid__op__eA.vault"));
+        let decoded = decode_object_name("not-a-uuid__op__eA.vault");
         assert_eq!(decoded.name, "not-a-uuid__op__eA.vault");
         assert!(decoded.op_id.is_none());
         let decoded = decode_object_name(&plain);
@@ -785,7 +791,10 @@ mod tests {
     #[test]
     fn ids_and_paths_reject_traversal() {
         assert_eq!(parse_folder_id("dir:").expect("root"), "");
-        assert_eq!(parse_folder_id("dir:_meta/audit").expect("nested"), "_meta/audit");
+        assert_eq!(
+            parse_folder_id("dir:_meta/audit").expect("nested"),
+            "_meta/audit"
+        );
         assert!(parse_folder_id("obj:x").is_err());
         assert!(parse_folder_id("dir:../escape").is_err());
         assert!(parse_folder_id("dir:data//x").is_err());
@@ -827,10 +836,7 @@ mod tests {
             entries: BTreeMap::from([
                 ("data/changed.vault".to_string(), "new-rev".to_string()),
                 ("data/unchanged.vault".to_string(), "same-rev".to_string()),
-                (
-                    "data/newer.vault".to_string(),
-                    "newest-rev".to_string(),
-                ),
+                ("data/newer.vault".to_string(), "newest-rev".to_string()),
             ]),
             objects: vec![
                 snapshot_entry(

@@ -1,4 +1,7 @@
-use crate::storage::{self, S3Config, S3CredentialStore, S3Credentials, StorageClient, StorageProvider, StorageSettings};
+use crate::storage::{
+    self, S3Config, S3CredentialStore, S3Credentials, StorageClient, StorageProvider,
+    StorageSettings,
+};
 use crate::{audit, auth, crypto, db, disk, drive, import, retention, sync, vault};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -1113,12 +1116,9 @@ async fn get_storage_client(
     let settings = load_storage_settings(app)?;
     match settings.provider {
         StorageProvider::GoogleDrive => {
-            let oauth = auth::GoogleOAuthClient::from_environment()
-                .map_err(|error| error.to_string())?;
-            let access_token = match oauth
-                .access_token(&auth::CredentialManagerTokenStore)
-                .await
-            {
+            let oauth =
+                auth::GoogleOAuthClient::from_environment().map_err(|error| error.to_string())?;
+            let access_token = match oauth.access_token(&auth::CredentialManagerTokenStore).await {
                 Ok(token) => token,
                 Err(error) => {
                     if auth_runtime.state().ok() == Some(auth::AuthState::Authorized) {
@@ -1177,22 +1177,27 @@ fn storage_settings_view(
     }
 }
 
-fn storage_has_s3_credentials() -> Result<bool, String> {
+fn storage_has_s3_credentials(settings: &StorageSettings) -> Result<bool, String> {
+    if settings.s3.is_none() {
+        return Ok(false);
+    }
     S3CredentialStore::load()
         .map(|credentials| credentials.is_some())
         .map_err(|error| error.to_string())
 }
 
-/// Clears local remote mappings when the active provider changes and a
-/// database already exists. Refuses the switch if the database cannot be
-/// opened so stale provider object IDs are never mixed with a new provider.
+/// Clears local remote mappings when the active provider or remote location
+/// changes and a database already exists. Refuses the switch if the database
+/// cannot be opened so stale provider object IDs are never mixed with a new
+/// provider.
 fn reset_remote_mappings_for_switch(
     app: &AppHandle,
     db_runtime: &db::DbRuntime,
-    current: StorageProvider,
-    next: StorageProvider,
+    current: &StorageSettings,
+    next_provider: StorageProvider,
+    next_s3: Option<&S3Config>,
 ) -> Result<(), String> {
-    if current == next {
+    if !storage::location_changed(current, next_provider, next_s3) {
         return Ok(());
     }
     let path = db_path(app)?;
@@ -1205,10 +1210,26 @@ fn reset_remote_mappings_for_switch(
         .map_err(|error| error.to_string())
 }
 
+fn describe_storage_test_error(error: drive::DriveError) -> String {
+    match error {
+        drive::DriveError::NotFound | drive::DriveError::StorageStatus(404) => {
+            "Bucket not found. Check the bucket name and provider.".to_string()
+        }
+        drive::DriveError::StorageStatus(401) | drive::DriveError::StorageStatus(403) => {
+            "Access denied. Check the access key permissions for this bucket.".to_string()
+        }
+        drive::DriveError::StorageUnavailable => {
+            "Could not reach the storage endpoint. Check the endpoint, network, and credentials."
+                .to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 #[tauri::command]
 pub fn get_storage_settings(app: AppHandle) -> Result<StorageSettingsView, String> {
     let settings = load_storage_settings(&app)?;
-    let has_credentials = storage_has_s3_credentials()?;
+    let has_credentials = storage_has_s3_credentials(&settings)?;
     Ok(storage_settings_view(&settings, has_credentials))
 }
 
@@ -1220,19 +1241,25 @@ pub fn set_storage_provider(
 ) -> Result<StorageSettingsView, String> {
     let mut settings = load_storage_settings(&app)?;
     if settings.provider != provider {
-        reset_remote_mappings_for_switch(&app, &db_runtime, settings.provider, provider)?;
-        settings.provider = provider;
-        if provider.is_s3()
+        let discard_s3_config = provider.is_s3()
             && settings
                 .s3
                 .as_ref()
-                .is_some_and(|config| config.provider != provider)
-        {
+                .is_some_and(|config| config.provider != provider);
+        let next_s3 = if discard_s3_config {
+            None
+        } else {
+            settings.s3.as_ref()
+        };
+        reset_remote_mappings_for_switch(&app, &db_runtime, &settings, provider, next_s3)?;
+        if discard_s3_config {
+            S3CredentialStore::delete().map_err(|error| error.to_string())?;
             settings.s3 = None;
         }
+        settings.provider = provider;
         save_storage_settings(&app, &settings)?;
     }
-    let has_credentials = storage_has_s3_credentials()?;
+    let has_credentials = storage_has_s3_credentials(&settings)?;
     Ok(storage_settings_view(&settings, has_credentials))
 }
 
@@ -1244,42 +1271,49 @@ pub async fn save_s3_config(
     access_key_id: Option<String>,
     secret_access_key: Option<String>,
 ) -> Result<StorageSettingsView, String> {
+    let config = config.normalized().map_err(|error| error.to_string())?;
+    let current = load_storage_settings(&app)?;
     let access_key_id = access_key_id.map(Zeroizing::new);
     let secret_access_key = secret_access_key.map(Zeroizing::new);
     let provided_access = access_key_id
         .as_deref()
-        .map(str::trim)
+        .map(|value| value.trim())
         .filter(|value| !value.is_empty());
     let provided_secret = secret_access_key
         .as_deref()
         .filter(|value| !value.trim().is_empty());
+    let can_reuse_credentials = current
+        .s3
+        .as_ref()
+        .is_some_and(|stored| stored.provider == config.provider);
     let credentials = match (provided_access, provided_secret) {
         (Some(access), Some(secret)) => {
             S3Credentials::new(access, secret.as_str()).map_err(|error| error.to_string())?
         }
-        (None, None) => S3CredentialStore::load()
+        (None, None) if can_reuse_credentials => S3CredentialStore::load()
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "Enter the S3 access key ID and secret access key.".to_string())?,
+        (None, None) => {
+            return Err("Enter the S3 access key ID and secret access key.".to_string());
+        }
         _ => {
             return Err("Enter both the S3 access key ID and secret access key.".to_string());
         }
     };
-    let config = config.normalized().map_err(|error| error.to_string())?;
-    let client = storage::S3DriveClient::new(&config, &credentials)
-        .map_err(|error| error.to_string())?;
+    let client =
+        storage::S3DriveClient::new(&config, &credentials).map_err(|error| error.to_string())?;
     client
         .test_connection()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(describe_storage_test_error)?;
 
-    let current = load_storage_settings(&app)?;
-    reset_remote_mappings_for_switch(&app, &db_runtime, current.provider, config.provider)?;
+    reset_remote_mappings_for_switch(&app, &db_runtime, &current, config.provider, Some(&config))?;
     S3CredentialStore::save(&credentials).map_err(|error| error.to_string())?;
     let mut next = current;
     next.provider = config.provider;
     next.s3 = Some(config);
     save_storage_settings(&app, &next)?;
-    let has_credentials = storage_has_s3_credentials()?;
+    let has_credentials = storage_has_s3_credentials(&next)?;
     Ok(storage_settings_view(&next, has_credentials))
 }
 
@@ -1349,10 +1383,7 @@ pub async fn sign_in(runtime: State<'_, auth::AuthRuntime>, app: AppHandle) -> R
 }
 
 #[tauri::command]
-pub fn sign_out(
-    app: AppHandle,
-    runtime: State<'_, auth::AuthRuntime>,
-) -> Result<(), String> {
+pub fn sign_out(app: AppHandle, runtime: State<'_, auth::AuthRuntime>) -> Result<(), String> {
     let settings = load_storage_settings(&app)?;
     match settings.provider {
         StorageProvider::GoogleDrive => {
