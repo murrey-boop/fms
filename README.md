@@ -33,7 +33,9 @@ Phases 1–7 and the follow-up hardening phases A–E are implemented:
 Real-account acceptance testing requires a Google OAuth Desktop client ID
 (`VAULT_SYNC_GOOGLE_CLIENT_ID`) and Desktop client secret
 (`VAULT_SYNC_GOOGLE_CLIENT_SECRET`) and is tracked in
-[docs/LIVE_TEST_CHECKLIST.md](docs/LIVE_TEST_CHECKLIST.md).
+[docs/LIVE_TEST_CHECKLIST.md](docs/LIVE_TEST_CHECKLIST.md). The Windows
+installer workflow embeds these values at build time from the repository
+secrets of the same names; runtime environment variables override them.
 
 ## Recovery limits
 
@@ -58,14 +60,20 @@ npm run build
 npm run tauri dev
 ```
 
-For Google Drive testing, configure a Google OAuth **Desktop app** client ID and
-secret in the shell that launches the app:
+For Google Drive development, configure a Google OAuth **Desktop app** client ID
+and secret in the shell that launches the app:
 
 ```bash
 VAULT_SYNC_GOOGLE_CLIENT_ID="your-desktop-client-id" \
 VAULT_SYNC_GOOGLE_CLIENT_SECRET="your-desktop-client-secret" \
 npm run tauri dev
 ```
+
+For a local release build (`npm run tauri build`), export the same variables
+before building to embed them as defaults in the installer. CI does this for
+Windows installers from the `VAULT_SYNC_GOOGLE_CLIENT_ID` and
+`VAULT_SYNC_GOOGLE_CLIENT_SECRET` repository secrets. Values supplied to the
+installed app at runtime take precedence over the embedded defaults.
 
 The client ID is public application configuration. Google also issues a client
 secret for **Desktop app** clients and requires it on the token endpoint;

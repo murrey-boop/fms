@@ -92,6 +92,9 @@ jobs:
         run: npm ci
 
       - name: Build unsigned Windows installer
+        env:
+          VAULT_SYNC_GOOGLE_CLIENT_ID: ${{ secrets.VAULT_SYNC_GOOGLE_CLIENT_ID }}
+          VAULT_SYNC_GOOGLE_CLIENT_SECRET: ${{ secrets.VAULT_SYNC_GOOGLE_CLIENT_SECRET }}
         run: npm run tauri build
 
       - name: Upload MSI and NSIS artifacts

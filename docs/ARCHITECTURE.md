@@ -196,5 +196,8 @@ The OAuth client ID is supplied by `VAULT_SYNC_GOOGLE_CLIENT_ID`. It is public
 configuration, not a secret. The Desktop app client secret is supplied by
 `VAULT_SYNC_GOOGLE_CLIENT_SECRET` and is sent only to Google's token endpoint
 (exchange and refresh); Google documents it as non-confidential for installed
-apps. Live Google-account acceptance testing remains a manual setup step
-tracked in `docs/LIVE_TEST_CHECKLIST.md`.
+apps. Release builds can embed build-time values under the same variable names
+(CI reads them from repository secrets for Windows installers); runtime
+environment variables override the embedded defaults. Live Google-account
+acceptance testing remains a manual setup step tracked in
+`docs/LIVE_TEST_CHECKLIST.md`.

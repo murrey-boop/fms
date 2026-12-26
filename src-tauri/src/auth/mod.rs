@@ -258,21 +258,47 @@ pub struct GoogleOAuthClient {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+fn resolve_oauth_config(
+    runtime_client_id: Option<&str>,
+    built_client_id: Option<&str>,
+    runtime_client_secret: Option<&str>,
+    built_client_secret: Option<&str>,
+) -> Result<(String, Option<Zeroizing<String>>), AuthError> {
+    let client_id = [runtime_client_id, built_client_id]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or(AuthError::MissingClientId)?;
+    let client_secret = [runtime_client_secret, built_client_secret]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(|value| Zeroizing::new(value.to_string()));
+    Ok((client_id, client_secret))
+}
+
 impl GoogleOAuthClient {
     pub fn from_environment() -> Result<Self, AuthError> {
-        let client_id = std::env::var("VAULT_SYNC_GOOGLE_CLIENT_ID")
+        let runtime_client_id = std::env::var("VAULT_SYNC_GOOGLE_CLIENT_ID").ok();
+        let runtime_client_secret = std::env::var("VAULT_SYNC_GOOGLE_CLIENT_SECRET")
             .ok()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(AuthError::MissingClientId)?;
+            .map(Zeroizing::new);
+        // Runtime environment variables override the configuration embedded at
+        // build time. CI injects the Desktop OAuth client values into release
+        // installers so users can sign in without launching from a shell.
+        let (client_id, client_secret) = resolve_oauth_config(
+            runtime_client_id.as_deref(),
+            option_env!("VAULT_SYNC_GOOGLE_CLIENT_ID"),
+            runtime_client_secret.as_ref().map(|value| value.as_str()),
+            option_env!("VAULT_SYNC_GOOGLE_CLIENT_SECRET"),
+        )?;
         // Google requires the Desktop app client secret on the token endpoint
         // (the authorization-code exchange and refresh). Google documents this
         // value as non-confidential for installed apps; it is still never sent
         // in the authorization URL, logged, or exposed to the frontend.
-        let client_secret = std::env::var("VAULT_SYNC_GOOGLE_CLIENT_SECRET")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(Zeroizing::new);
         Ok(Self {
             client_id,
             client_secret,
@@ -637,8 +663,8 @@ fn unix_time() -> u64 {
 mod tests {
     use super::{
         accept_callback, build_authorization_url, chunk_manifest, chunk_secret,
-        known_token_error_code, parse_chunk_manifest, AuthError, AuthRuntime, AuthState,
-        GoogleOAuthClient, OAuthTokens, TokenStore, DRIVE_FILE_SCOPE, TOKEN_CHUNK_LIMIT,
+        known_token_error_code, parse_chunk_manifest, resolve_oauth_config, AuthError, AuthRuntime,
+        AuthState, GoogleOAuthClient, OAuthTokens, TokenStore, DRIVE_FILE_SCOPE, TOKEN_CHUNK_LIMIT,
         TOKEN_CHUNK_SIZE,
     };
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -700,6 +726,35 @@ mod tests {
         assert!(matches!(
             oauth.access_token(&store).await,
             Err(AuthError::AuthenticationRequired)
+        ));
+    }
+
+    #[test]
+    fn oauth_config_prefers_runtime_and_falls_back_to_build_time_values() {
+        let (id, secret) = resolve_oauth_config(
+            Some(" runtime-id "),
+            Some("built-id"),
+            Some(" runtime-secret "),
+            Some("built-secret"),
+        )
+        .expect("runtime config");
+        assert_eq!(id, "runtime-id");
+        assert_eq!(
+            secret.as_deref().map(String::as_str),
+            Some("runtime-secret")
+        );
+
+        let (id, secret) =
+            resolve_oauth_config(None, Some(" built-id "), Some("  "), Some(" built-secret "))
+                .expect("built config");
+        assert_eq!(id, "built-id");
+        assert_eq!(secret.as_deref().map(String::as_str), Some("built-secret"));
+
+        let (_, secret) = resolve_oauth_config(Some("id"), None, None, None).expect("id only");
+        assert!(secret.is_none());
+        assert!(matches!(
+            resolve_oauth_config(None, Some("   "), Some("secret"), None),
+            Err(AuthError::MissingClientId)
         ));
     }
 

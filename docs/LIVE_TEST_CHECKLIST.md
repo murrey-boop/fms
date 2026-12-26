@@ -37,8 +37,12 @@ Windows VM. Run the automated suites first (`cargo fmt --check`,
   npm run tauri dev
   ```
 
-  If the secret is missing, Google rejects the token exchange with
-  `HTTP 400, error: invalid_request`.
+  For installed builds, export the same variables before `npm run tauri build`
+  to embed them, or configure the `VAULT_SYNC_GOOGLE_CLIENT_ID` and
+  `VAULT_SYNC_GOOGLE_CLIENT_SECRET` GitHub repository secrets so the CI
+  Windows installer embeds them. Runtime environment variables override the
+  embedded defaults. If the secret is missing, Google rejects the token
+  exchange with `HTTP 400, error: invalid_request`.
 
 ## 1. First launch, vault creation, passphrase policy
 
